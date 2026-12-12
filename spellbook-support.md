@@ -77,8 +77,8 @@ Some releases share a protocol number. `minecraft-data` lists only one name per 
 
 ## How routing works
 
-spellbook keeps a graph of translation steps, one per pair of adjacent versions, in `EDGES`. To handle a client, it finds the shortest chain of steps from the native version (767) to the client's version and applies each one in order. A version with a direct edge takes one step. A version reached only through a chain takes one step per version in between. For example, 775 has no direct edge, so it takes eight steps from 767.
+Client versions with the same login layout form a group, listed in `LAYOUTS` in `spellbook`. Every group is one jump from the native version (767), so a client in any version of a group is reached in a single hop. The log shows the group as a range, for example `767 -> 768-775`.
 
 ## Adding a version
 
-Add an `Edge` to `EDGES` in `spellbook` from the previous version to the new one, with a function that converts its login packets if the layout changed. Add a direct edge from 767 only if it's cheaper than the chain. Then update the row in this table.
+If the new version has the same login layout as a group, extend that group's range in `LAYOUTS` in `spellbook`. Otherwise add a new `Layout` with its own conversion function. Then update the row in this table.
