@@ -2,6 +2,8 @@ mod config;
 mod configuration;
 mod registries;
 mod connection;
+mod chunk;
+mod play;
 
 use config::Config;
 use std::io;

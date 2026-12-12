@@ -3,6 +3,8 @@ pub struct Config {
     pub bind: String,
     pub motd: String,
     pub max_players: u32,
+    /// Chunk radius sent to each player.
+    pub view_distance: i32,
 }
 
 impl Default for Config {
@@ -11,6 +13,7 @@ impl Default for Config {
             bind: "0.0.0.0:25565".to_string(),
             motd: "Spellcraft".to_string(),
             max_players: 20,
+            view_distance: 4,
         }
     }
 }

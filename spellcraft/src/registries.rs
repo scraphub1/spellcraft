@@ -341,3 +341,14 @@ pub static REGISTRIES: &[(&str, &[&str])] = &[
         "minecraft:ward",
     ]),
 ];
+
+/// Index of `key` in `registry`, which is the ID the client uses for it.
+pub fn registry_index(registry: &str, key: &str) -> Option<i32> {
+    REGISTRIES
+        .iter()
+        .find(|(name, _)| *name == registry)?
+        .1
+        .iter()
+        .position(|k| *k == key)
+        .map(|i| i as i32)
+}

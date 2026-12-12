@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 incantation = { path = "../incantation" }
+sanctum = { path = "../sanctum" }
 spellbook = { path = "../spellbook" }
 summoner = { path = "../summoner" }
 tokio = { version = "1", features = ["full"] }

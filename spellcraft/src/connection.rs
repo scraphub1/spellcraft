@@ -46,11 +46,12 @@ pub async fn handle(stream: TcpStream, cfg: Arc<Config>) -> io::Result<()> {
     match next_state {
         1 => status(&mut conn, protocol_version, &cfg).await,
         2 => {
-            let player = summoner::login(&mut conn.reader, &mut conn.writer, protocol_version, Mode::Offline).await?;
+            let Connection { mut reader, mut writer } = conn;
+            let player = summoner::login(&mut reader, &mut writer, protocol_version, Mode::Offline).await?;
             if let Some(player) = player {
                 if protocol_version == spellbook::NATIVE {
-                    if crate::configuration::run(&mut conn.reader, &mut conn.writer).await? {
-                        println!("[spellcraft] {} finished configuration; play is not implemented yet", player.name);
+                    if crate::configuration::run(&mut reader, &mut writer).await? {
+                        crate::play::run(reader, &mut writer, &player.name, &cfg).await?;
                     } else {
                         println!("[spellcraft] {} refused: missing core pack", player.name);
                     }

@@ -50,6 +50,11 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
+    pub fn i64(&mut self) -> io::Result<i64> {
+        let b = self.take(8)?;
+        Ok(i64::from_be_bytes(b.try_into().expect("take(8) returns 8 bytes")))
+    }
+
     pub fn varint(&mut self) -> io::Result<i32> {
         let mut value = 0i32;
         for i in 0..5 {
@@ -106,6 +111,30 @@ impl Writer {
 
     pub fn bool(&mut self, v: bool) {
         self.buf.push(v as u8);
+    }
+
+    pub fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn i8(&mut self, v: i8) {
+        self.buf.push(v as u8);
+    }
+
+    pub fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
     pub fn varint(&mut self, mut v: i32) {

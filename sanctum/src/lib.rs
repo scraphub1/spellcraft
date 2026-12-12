@@ -11,6 +11,9 @@ pub const MAX_Y: i32 = 319;
 /// Blocks along one side of a chunk.
 pub const CHUNK_SIZE: i32 = 16;
 
+/// Vertical sections in a chunk column (24 for the overworld).
+pub const SECTION_COUNT: usize = ((MAX_Y - MIN_Y + 1) / CHUNK_SIZE) as usize;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockPos {
     pub x: i32,
@@ -53,6 +56,12 @@ pub struct Chunk {
 impl Chunk {
     pub fn block(&self, _pos: BlockPos) -> Block {
         Block::Air
+    }
+
+    /// Whether a section (0 is the bottom one) holds only air. Every section
+    /// of a blank world is air.
+    pub fn section_is_air(&self, _section: usize) -> bool {
+        true
     }
 }
 
@@ -116,6 +125,12 @@ mod tests {
         assert_eq!(BlockPos::new(16, 0, 16).chunk(), ChunkPos { x: 1, z: 1 });
         assert_eq!(BlockPos::new(-1, 0, -1).chunk(), ChunkPos { x: -1, z: -1 });
         assert_eq!(BlockPos::new(-16, 0, -17).chunk(), ChunkPos { x: -1, z: -2 });
+    }
+
+    #[test]
+    fn overworld_has_24_sections() {
+        assert_eq!(SECTION_COUNT, 24);
+        assert!(World::blank("t").chunk(ChunkPos { x: 0, z: 0 }).section_is_air(SECTION_COUNT - 1));
     }
 
     #[test]
