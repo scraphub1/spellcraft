@@ -2,14 +2,14 @@
 
 Java Edition protocol numbers in descending order. The version names come from the `minecraft-data` package. Snapshots and pre-releases are left out.
 
-Spellcraft handles protocol 767 (1.21.1) natively. Spellbook translates login for 768 through 775. Protocols 776 and 777 have no protocol data yet, so they can't be translated. Status requests work for any protocol number, since the server echoes it back.
+Spellcraft handles protocol 767 (1.21.1) natively. Spellbook translates login for 768 through 777. Protocols 776 and 777 are translated as well. Their login layout matches 775. Their login IDs were checked against the wiki and go-mcjava's v776 and v777 packages. Status requests work for any protocol number, since the server echoes it back.
 
 Joining needs the configuration and play states too. Those are not translated yet.
 
 | Protocol | Minecraft version | Support |
 |---------:|-------------------|---------|
-| 777 | 26.3 | Status only (no protocol data yet) |
-| 776 | 26.2 | Status only (no protocol data yet) |
+| 777 | 26.3 | Login (translated) |
+| 776 | 26.2 | Login (translated) |
 | 775 | 26.1.2 | Login (translated) |
 | 774 | 1.21.11 | Login (translated) |
 | 773 | 1.21.10 | Login (translated) |

@@ -6,7 +6,8 @@
 //! version and applies them in order. A client can be reached by one direct
 //! edge or by several chained edges, whichever is shorter.
 //!
-//! Only login is translated for now. Configuration and play packets have
+//! Only login is translated for now. Login layouts for 768 through 777 were
+//! checked against the wiki's Game Profile definition and go-mcjava's server. Configuration and play packets have
 //! different IDs in later versions, and spellcraft doesn't send them yet.
 
 use std::collections::{HashMap, VecDeque};
@@ -49,6 +50,8 @@ pub static EDGES: &[Edge] = &[
     Edge { from: 772, to: 773, login_success: same_layout },
     Edge { from: 773, to: 774, login_success: same_layout },
     Edge { from: 774, to: 775, login_success: same_layout },
+    Edge { from: 775, to: 776, login_success: same_layout },
+    Edge { from: 776, to: 777, login_success: same_layout },
 ];
 
 /// Shortest chain of edges from `from` to `to`, found by breadth-first
@@ -148,10 +151,16 @@ mod tests {
     }
 
     #[test]
-    fn unreachable_versions_are_rejected() {
-        assert_eq!(native_for(776), None);
-        assert_eq!(native_for(777), None);
+    fn newest_versions_are_reachable() {
+        assert_eq!(shortest_path(EDGES, 767, 777).unwrap().len(), 10);
+        assert_eq!(login_success(777, &[9, 1]), Some(vec![9]));
+        assert_eq!(native_for(776), Some(NATIVE));
+    }
+
+    #[test]
+    fn unknown_versions_are_rejected() {
+        assert_eq!(native_for(778), None);
         assert_eq!(native_for(47), None);
-        assert_eq!(login_success(776, &[1]), None);
+        assert_eq!(login_success(778, &[1]), None);
     }
 }
