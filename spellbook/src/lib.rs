@@ -143,27 +143,15 @@ pub fn log(msg: &str) {
 }
 
 /// Translates a player's Login Finished payload for their client version and
-/// logs the route, the sizes, and both payloads in hex. Returns `None` if the
-/// client can't be reached.
+/// logs one summary line. Returns `None` if the client can't be reached.
 pub fn translate_login(player: &str, client_protocol: i32, native: &[u8]) -> Option<Vec<u8>> {
-    let route = describe_route(client_protocol);
-    let Some(route) = route else {
+    let Some(route) = describe_route(client_protocol) else {
         log(&format!("{player}: no route to protocol {client_protocol}, login refused"));
         return None;
     };
     let out = login_success(client_protocol, native)?;
-    log(&format!(
-        "{player}: client protocol {client_protocol}, route {route}, login_finished {} -> {} bytes",
-        native.len(),
-        out.len()
-    ));
-    log(&format!("{player}: native payload {}", to_hex(native)));
-    log(&format!("{player}: sent payload    {}", to_hex(&out)));
+    log(&format!("{player}: client protocol {client_protocol}, route {route}"));
     Some(out)
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

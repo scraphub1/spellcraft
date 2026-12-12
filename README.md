@@ -6,6 +6,7 @@ A Minecraft server written in Rust. One binary, one port.
 
 - `incantation/`: shared wire code (VarInt, framing, handshake).
 - `spellbook/`: version translation. Maps client protocol numbers to native ones.
+- `summoner/`: logins. Offline mode now, with online mode and skins planned. Holds the per-version login packets.
 - `spellcraft/`: the server. Listens on 25565 and handles all clients.
 
 ## Run
@@ -18,7 +19,9 @@ Connect in the Minecraft client to `localhost:25565`. Offline mode only.
 
 - [x] Single listener, shared wire code
 - [x] Status ping for any client version
-- [x] Offline-mode login on protocol 767 (1.21)
+- [x] Offline-mode login, with translation to 26.x clients (summoner, spellbook)
+- [ ] Online mode (Mojang authentication)
+- [ ] Skins
 - [ ] Translators in spellbook for other versions
 - [ ] Configuration and play states
 - [ ] Player tracking and visibility

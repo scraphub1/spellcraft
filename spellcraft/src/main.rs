@@ -1,6 +1,5 @@
 mod config;
 mod connection;
-mod protocol;
 
 use config::Config;
 use std::io;

@@ -300,6 +300,17 @@ name = "spellcraft"
 version = "0.1.0"
 dependencies = [
  "incantation",
+ "serde_json",
+ "spellbook",
+ "summoner",
+ "tokio",
+]
+
+[[package]]
+name = "summoner"
+version = "0.1.0"
+dependencies = [
+ "incantation",
  "md5",
  "serde_json",
  "spellbook",
