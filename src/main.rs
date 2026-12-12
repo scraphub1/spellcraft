@@ -1,0 +1,32 @@
+mod config;
+mod connection;
+mod net;
+mod protocol;
+
+use config::Config;
+use std::io;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    let cfg = Arc::new(Config::default());
+    let listener = TcpListener::bind(&cfg.bind).await?;
+    println!("spellcraft listening on {}", cfg.bind);
+
+    loop {
+        let (stream, addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            if let Err(e) = connection::handle(stream, cfg).await {
+                eprintln!("{addr}: {e}");
+            }
+        });
+    }
+}

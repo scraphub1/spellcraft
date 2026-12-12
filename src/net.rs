@@ -1,0 +1,187 @@
+//! Wire primitives: VarInt, strings, and packet framing.
+//! Packet framing is version-independent; only packet IDs and payloads differ.
+
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const MAX_PACKET_LEN: i32 = 2 * 1024 * 1024;
+
+pub struct Packet {
+    pub id: i32,
+    pub data: Vec<u8>,
+}
+
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Cursor over a packet payload.
+pub struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| invalid("unexpected end of packet"))?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    pub fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn u16(&mut self) -> io::Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    pub fn varint(&mut self) -> io::Result<i32> {
+        let mut value = 0i32;
+        for i in 0..5 {
+            let b = self.u8()?;
+            value |= ((b & 0x7F) as i32) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(invalid("VarInt too big"))
+    }
+
+    pub fn string(&mut self, max_chars: usize) -> io::Result<String> {
+        let len = self.varint()?;
+        if len < 0 || len as usize > max_chars * 4 {
+            return Err(invalid("string too long"));
+        }
+        let bytes = self.take(len as usize)?;
+        let s = std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8"))?;
+        if s.chars().count() > max_chars {
+            return Err(invalid("string too long"));
+        }
+        Ok(s.to_owned())
+    }
+
+    pub fn uuid(&mut self) -> io::Result<[u8; 16]> {
+        let b = self.take(16)?;
+        Ok(b.try_into().expect("take(16) returns 16 bytes"))
+    }
+}
+
+/// Builder for packet payloads.
+#[derive(Default)]
+pub struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+
+    pub fn bool(&mut self, v: bool) {
+        self.buf.push(v as u8);
+    }
+
+    pub fn varint(&mut self, mut v: i32) {
+        loop {
+            if v & !0x7F == 0 {
+                self.buf.push(v as u8);
+                return;
+            }
+            self.buf.push(((v & 0x7F) | 0x80) as u8);
+            v = ((v as u32) >> 7) as i32;
+        }
+    }
+
+    pub fn string(&mut self, s: &str) {
+        self.varint(s.len() as i32);
+        self.bytes(s.as_bytes());
+    }
+
+    pub fn uuid(&mut self, u: &[u8; 16]) {
+        self.bytes(u);
+    }
+}
+
+async fn read_varint_stream<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<i32> {
+    let mut value = 0i32;
+    for i in 0..5 {
+        let b = r.read_u8().await?;
+        value |= ((b & 0x7F) as i32) << (7 * i);
+        if b & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(invalid("VarInt too big"))
+}
+
+pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Packet> {
+    let len = read_varint_stream(r).await?;
+    if len <= 0 || len > MAX_PACKET_LEN {
+        return Err(invalid("bad packet length"));
+    }
+    let mut body = vec![0u8; len as usize];
+    r.read_exact(&mut body).await?;
+    let mut rd = Reader::new(&body);
+    let id = rd.varint()?;
+    let data = body[rd.position()..].to_vec();
+    Ok(Packet { id, data })
+}
+
+pub async fn write_packet<W: AsyncWrite + Unpin>(w: &mut W, id: i32, data: &[u8]) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(id);
+    body.bytes(data);
+    let body = body.into_bytes();
+
+    let mut framed = Writer::new();
+    framed.varint(body.len() as i32);
+    framed.bytes(&body);
+    w.write_all(&framed.into_bytes()).await?;
+    w.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_roundtrip() {
+        for v in [0, 1, 127, 128, 255, 25565, i32::MAX, -1, i32::MIN] {
+            let mut w = Writer::new();
+            w.varint(v);
+            let bytes = w.into_bytes();
+            assert_eq!(Reader::new(&bytes).varint().unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn string_roundtrip() {
+        let mut w = Writer::new();
+        w.string("Steve");
+        let bytes = w.into_bytes();
+        assert_eq!(Reader::new(&bytes).string(16).unwrap(), "Steve");
+    }
+}
