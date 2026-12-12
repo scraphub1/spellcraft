@@ -18,7 +18,13 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let cfg = Arc::new(Config::default());
-    let roster = Arc::new(roster::Roster::new(&cfg.ops));
+    let debug = std::env::args().any(|a| a == "--debugutils");
+    let mut roster = roster::Roster::new(&cfg.ops);
+    roster.set_debug_utils(debug);
+    if debug {
+        println!("[spellcraft] debug utilities enabled (--debugutils)");
+    }
+    let roster = Arc::new(roster);
     tokio::spawn(console(roster.clone()));
     println!("[spellbook] joinable protocols: {}", spellbook::joinable_summary());
     let listener = TcpListener::bind(&cfg.bind).await?;

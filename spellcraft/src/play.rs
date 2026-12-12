@@ -66,6 +66,11 @@ const SB_CHAT_MESSAGE: i32 = 0x06;
 const SB_TAB_COMPLETE: i32 = 0x0B;
 const TAB_COMPLETE: i32 = 0x10;
 const DECLARE_COMMANDS: i32 = 0x11;
+const ENTITY_STATUS: i32 = 0x1F;
+
+/// Entity status for operator level: 24 plus the level. The client uses it to
+/// decide which menus, such as the gamemode switcher, it shows.
+const STATUS_OP_LEVEL: i8 = 24;
 
 /// Block dig statuses for dropping items and swapping hands (F key).
 const DIG_DROP_STACK: i32 = 3;
@@ -89,13 +94,18 @@ const INFO_ADD_GAMEMODE_LISTED: u8 = 0x01 | 0x04 | 0x08;
 /// Game event 13: the client waits for chunks before showing the world.
 const EVENT_LEVEL_CHUNKS_LOAD_START: u8 = 13;
 
-const GAMEMODE_CREATIVE: i8 = 1;
 const OVERWORLD: &str = "minecraft:overworld";
 const PLAINS: &str = "minecraft:plains";
 const TELEPORT_ID: i32 = 1;
 
 /// Player abilities: invulnerable, flying, allow flying, creative.
 const ABILITIES_HOVER: i8 = 0x0F;
+/// Player abilities for spectators: invulnerable, flying, allow flying.
+const ABILITIES_SPECTATOR: i8 = 0x07;
+/// Player info action: update game mode.
+const INFO_UPDATE_GAMEMODE: u8 = 0x04;
+/// Game event 3: change game mode, with the mode as a float.
+const EVENT_CHANGE_GAMEMODE: u8 = 3;
 
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -237,7 +247,11 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
             let sequence = rd.varint()?;
             let changes = match status {
                 DIG_BREAK_START | DIG_BREAK_FINISH => {
-                    roster.set_block(BlockPos::new(x, y, z), sanctum::AIR);
+                    let pos = BlockPos::new(x, y, z);
+                    if roster.set_block(pos, sanctum::AIR) {
+                        // Sent before the acknowledgement, so the client doesn't drop its prediction early.
+                        send_block_change(w, pos, sanctum::AIR).await?;
+                    }
                     Vec::new()
                 }
                 DIG_DROP_STACK => roster.drop_held(id, true),
@@ -271,7 +285,11 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
                 .and_then(crate::roster::slot_item_id)
                 .and_then(blocks::block_for_item);
             if let Some(state) = state {
-                roster.set_block(offset(BlockPos::new(x, y, z), direction), state);
+                let pos = offset(BlockPos::new(x, y, z), direction);
+                if roster.set_block(pos, state) {
+                    // Sent before the acknowledgement, so the client doesn't drop its prediction early.
+                    send_block_change(w, pos, state).await?;
+                }
             }
             send_ack(w, sequence).await?;
         }
@@ -331,6 +349,51 @@ async fn send_system<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result
     body.bytes(&text.as_bytes()[..end]);
     body.bool(false); // not the action bar
     write_packet(w, SYSTEM_CHAT, &body.into_bytes()).await
+}
+
+/// Abilities for a game mode: creative and spectator can fly, and only
+/// creative is invulnerable and instant-breaking. Survival and adventure have none.
+fn abilities_for(mode: u8) -> i8 {
+    match mode {
+        1 => ABILITIES_HOVER,
+        3 => ABILITIES_SPECTATOR,
+        _ => 0,
+    }
+}
+
+async fn send_abilities<W: AsyncWrite + Unpin>(w: &mut W, mode: u8) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.i8(abilities_for(mode));
+    body.f32(0.05); // flying speed
+    body.f32(0.1); // walking speed
+    write_packet(w, PLAYER_ABILITIES, &body.into_bytes()).await
+}
+
+/// Tells a client its own game mode: the game event, then its abilities.
+async fn send_game_mode<W: AsyncWrite + Unpin>(w: &mut W, mode: u8) -> io::Result<()> {
+    let mut event = Writer::new();
+    event.u8(EVENT_CHANGE_GAMEMODE);
+    event.f32(mode as f32);
+    write_packet(w, GAME_STATE_CHANGE, &event.into_bytes()).await?;
+    send_abilities(w, mode).await
+}
+
+/// Tells every client a player's game mode, for the tab list.
+async fn send_game_mode_info<W: AsyncWrite + Unpin>(w: &mut W, uuid: [u8; 16], mode: u8) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.u8(INFO_UPDATE_GAMEMODE);
+    body.varint(1);
+    body.uuid(&uuid);
+    body.varint(mode as i32);
+    write_packet(w, PLAYER_INFO, &body.into_bytes()).await
+}
+
+/// Tells a client its operator level, so the client shows the menus that level allows.
+async fn send_op_level<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, level: u8) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.i32(entity_id);
+    body.bytes(&[(STATUS_OP_LEVEL + level as i8) as u8]);
+    write_packet(w, ENTITY_STATUS, &body.into_bytes()).await
 }
 
 /// Tells a client a block now has this state.
@@ -410,7 +473,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     login.varint(overworld);
     login.string(OVERWORLD);
     login.i64(0); // hashed seed
-    login.i8(GAMEMODE_CREATIVE);
+    login.i8(me.gamemode as i8);
     login.u8(0xFF); // previous gamemode: none
     login.bool(false); // debug world
     login.bool(false); // superflat
@@ -418,7 +481,8 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     login.varint(0); // portal cooldown
     login.bool(false); // enforces secure chat
     write_packet(w, LOGIN, &login.into_bytes()).await?;
-    write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name))).await?;
+    write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name), roster.debug_utils())).await?;
+    send_op_level(w, me.entity_id, roster.level(&me.name)).await?;
 
     // Chunks load before the client shows the world.
     let mut event = Writer::new();
@@ -464,11 +528,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     pos.varint(TELEPORT_ID);
     write_packet(w, SYNC_POSITION, &pos.into_bytes()).await?;
 
-    let mut abilities = Writer::new();
-    abilities.i8(ABILITIES_HOVER);
-    abilities.f32(0.05); // flying speed
-    abilities.f32(0.1); // walking speed
-    write_packet(w, PLAYER_ABILITIES, &abilities.into_bytes()).await?;
+    send_abilities(w, me.gamemode).await?;
 
     send_window_items(w, me).await?;
 
@@ -499,8 +559,15 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, ev
         Event::Equipped(p) if p.entity_id != me.entity_id => send_equipment(w, &p).await,
         Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
         Event::Chat(text) => send_system(w, &text).await,
+        Event::GameMode { entity_id, uuid, mode } => {
+            if entity_id == me.entity_id {
+                send_game_mode(w, mode).await?;
+            }
+            send_game_mode_info(w, uuid, mode).await
+        }
         Event::Permissions(name) if name == me.name => {
-            write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name))).await
+            write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name), roster.debug_utils())).await?;
+            send_op_level(w, me.entity_id, roster.level(&me.name)).await
         }
         Event::Permissions(_) => Ok(()),
         Event::Swung { entity_id, off_hand } if entity_id != me.entity_id => {
@@ -555,7 +622,7 @@ async fn send_player_info<W: AsyncWrite + Unpin>(w: &mut W, players: &[&Player])
         body.uuid(&p.uuid);
         body.string(&p.name);
         body.varint(0); // no profile properties (skins)
-        body.varint(GAMEMODE_CREATIVE as i32);
+        body.varint(p.gamemode as i32);
         body.bool(true); // listed
     }
     write_packet(w, PLAYER_INFO, &body.into_bytes()).await

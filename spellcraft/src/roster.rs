@@ -14,6 +14,9 @@ use tokio::sync::broadcast;
 
 pub type Uuid = [u8; 16];
 
+/// Game mode for new players: creative, as on the rest of the server.
+pub const DEFAULT_GAMEMODE: u8 = 1;
+
 /// Empty Slot encoding: item count 0.
 pub const EMPTY_SLOT: &[u8] = &[0];
 
@@ -52,6 +55,8 @@ pub struct Player {
     pub cursor: Vec<u8>,
     /// The state ID the client last sent, echoed in packets the server sends.
     pub state_id: i32,
+    /// Game mode: 0 survival, 1 creative, 2 adventure, 3 spectator.
+    pub gamemode: u8,
 }
 
 impl Player {
@@ -75,6 +80,8 @@ pub enum Event {
     BlockChanged { pos: BlockPos, state: u16 },
     /// A chat line for everyone.
     Chat(String),
+    /// A player's game mode changed.
+    GameMode { entity_id: i32, uuid: Uuid, mode: u8 },
     /// A player's operator level changed, so their command tree must be resent.
     Permissions(String),
     Left(Player),
@@ -93,6 +100,8 @@ pub type SlotChange = (usize, Vec<u8>);
 
 pub struct Roster {
     players: Mutex<BTreeMap<i32, Player>>,
+    /// Whether `--debugutils` was given. Enables the debug command.
+    debug_utils: bool,
     /// Operator levels by player name. Players without an entry are level 0.
     privileges: Mutex<BTreeMap<String, u8>>,
     world: Mutex<World>,
@@ -108,6 +117,7 @@ impl Roster {
         Self {
             players: Mutex::new(BTreeMap::new()),
             privileges: Mutex::new(privileges),
+            debug_utils: false,
             world: Mutex::new(World::blank("world")),
             next_id: AtomicI32::new(1),
             events,
@@ -116,6 +126,16 @@ impl Roster {
 
     fn players(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, Player>> {
         self.players.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Turns debug utilities on or off. Set once, before the server starts.
+    pub fn set_debug_utils(&mut self, on: bool) {
+        self.debug_utils = on;
+    }
+
+    /// Whether debug utilities are on.
+    pub fn debug_utils(&self) -> bool {
+        self.debug_utils
     }
 
     /// The operator level of a player, by name. Zero if they have none.
@@ -132,6 +152,27 @@ impl Roster {
             privileges.insert(name.to_string(), level);
         }
         let _ = self.events.send(Event::Permissions(name.to_string()));
+    }
+
+    /// Sets a player's game mode, matched by name without regard to case.
+    /// Returns `false` if nobody by that name is online.
+    pub fn set_gamemode(&self, name: &str, mode: u8) -> bool {
+        let mut players = self.players();
+        let Some(p) = players.values_mut().find(|p| p.name.eq_ignore_ascii_case(name)) else {
+            return false;
+        };
+        p.gamemode = mode;
+        let _ = self.events.send(Event::GameMode { entity_id: p.entity_id, uuid: p.uuid, mode });
+        true
+    }
+
+    /// The name of an online player as the server has it, matched without
+    /// regard to case. `None` if nobody by that name is online.
+    pub fn online_name(&self, name: &str) -> Option<String> {
+        self.players()
+            .values()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .map(|p| p.name.clone())
     }
 
     /// Names of the players online, sorted.
@@ -158,6 +199,15 @@ impl Roster {
     /// A copy of a chunk, for sending to a joining client.
     pub fn chunk(&self, pos: ChunkPos) -> Chunk {
         self.world().chunk(pos)
+    }
+
+    /// The block a player stands in, by name. `None` if they're not online.
+    pub fn player_block_pos(&self, name: &str) -> Option<BlockPos> {
+        self.players().values().find(|p| p.name == name).map(|p| BlockPos::new(
+            p.pose.x.floor() as i32,
+            p.pose.y.floor() as i32,
+            p.pose.z.floor() as i32,
+        ))
     }
 
     /// The state ID at a position.
@@ -198,6 +248,7 @@ impl Roster {
             inventory: vec![EMPTY_SLOT.to_vec(); INVENTORY_SLOTS],
             cursor: EMPTY_SLOT.to_vec(),
             state_id: 0,
+            gamemode: DEFAULT_GAMEMODE,
         };
         let others = players.values().cloned().collect();
         players.insert(me.entity_id, me.clone());
