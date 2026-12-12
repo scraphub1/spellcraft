@@ -75,6 +75,10 @@ Joining needs the configuration and play states too. Those are not translated ye
 
 Some releases share a protocol number. `minecraft-data` lists only one name per number here, so treat this table as a starting point and check the Minecraft Wiki protocol version page before writing a translator.
 
+## How routing works
+
+spellbook keeps a graph of translation steps, one per pair of adjacent versions, in `EDGES`. To handle a client, it finds the shortest chain of steps from the native version (767) to the client's version and applies each one in order. A version with a direct edge takes one step. A version reached only through a chain takes one step per version in between. For example, 775 has no direct edge, so it takes eight steps from 767.
+
 ## Adding a version
 
-Add a `Translator` in `spellbook` with the client protocol number and the native protocol it maps to, and implement `login_success` if the layout differs. Then update the row in this table.
+Add an `Edge` to `EDGES` in `spellbook` from the previous version to the new one, with a function that converts its login packets if the layout changed. Add a direct edge from 767 only if it's cheaper than the chain. Then update the row in this table.

@@ -1,103 +1,157 @@
 //! spellbook: version translation for spellcraft.
 //!
-//! The server calls `native_for` with the protocol number from a client's
-//! handshake to find the native protocol to handle it with. It calls
-//! `login_success` to convert the native Login Success payload into the
-//! client's layout.
+//! Translations form a graph. Each `Edge` converts server-to-client packets
+//! from one protocol version to the next. To reach a client, spellbook finds
+//! the shortest chain of edges from the native version to the client's
+//! version and applies them in order. A client can be reached by one direct
+//! edge or by several chained edges, whichever is shorter.
 //!
-//! Translation is login-only for now. Configuration and play packets have
+//! Only login is translated for now. Configuration and play packets have
 //! different IDs in later versions, and spellcraft doesn't send them yet.
+
+use std::collections::{HashMap, VecDeque};
 
 /// Protocol number spellcraft implements natively (Minecraft 1.21.1).
 pub const NATIVE: i32 = 767;
 
-pub trait Translator: Send + Sync {
-    /// Client protocol this translator accepts.
-    fn client_protocol(&self) -> i32;
-    /// Native protocol the translated packets are converted from.
-    fn native_protocol(&self) -> i32 {
-        NATIVE
-    }
-    /// Convert a native Login Success payload into this client's layout.
-    fn login_success(&self, native: &[u8]) -> Vec<u8> {
-        native.to_vec()
+/// Converts a Login Success payload from one layout to the next.
+pub type LoginConvert = fn(&[u8]) -> Vec<u8>;
+
+pub struct Edge {
+    pub from: i32,
+    pub to: i32,
+    pub login_success: LoginConvert,
+}
+
+/// Login Success has no trailing `strictErrorHandling` boolean from 1.21.3
+/// on. That boolean is the last byte of the native payload.
+fn drop_strict_error_handling(payload: &[u8]) -> Vec<u8> {
+    match payload.split_last() {
+        Some((_, rest)) => rest.to_vec(),
+        None => payload.to_vec(),
     }
 }
 
-/// Clients from 1.21.3 (768) on drop the trailing `strictErrorHandling`
-/// boolean from Login Success, which is the last byte of the native payload.
-pub struct NoStrictErrorHandling<const P: i32>;
-
-impl<const P: i32> Translator for NoStrictErrorHandling<P> {
-    fn client_protocol(&self) -> i32 {
-        P
-    }
-
-    fn login_success(&self, native: &[u8]) -> Vec<u8> {
-        match native.split_last() {
-            Some((_strict, rest)) => rest.to_vec(),
-            None => native.to_vec(),
-        }
-    }
+/// The layout didn't change between these versions.
+fn same_layout(payload: &[u8]) -> Vec<u8> {
+    payload.to_vec()
 }
 
-/// Every client version spellbook can translate. 776 (26.2) and 777 (26.3)
-/// are not here because no protocol data for them is available yet.
-pub static TRANSLATORS: &[&dyn Translator] = &[
-    &NoStrictErrorHandling::<768>,
-    &NoStrictErrorHandling::<769>,
-    &NoStrictErrorHandling::<770>,
-    &NoStrictErrorHandling::<771>,
-    &NoStrictErrorHandling::<772>,
-    &NoStrictErrorHandling::<773>,
-    &NoStrictErrorHandling::<774>,
-    &NoStrictErrorHandling::<775>,
+/// All known translation steps. Add an edge for each pair of adjacent
+/// versions that has verified protocol data. Add a longer edge only if a
+/// direct conversion is cheaper than the chain.
+pub static EDGES: &[Edge] = &[
+    Edge { from: 767, to: 768, login_success: drop_strict_error_handling },
+    Edge { from: 768, to: 769, login_success: same_layout },
+    Edge { from: 769, to: 770, login_success: same_layout },
+    Edge { from: 770, to: 771, login_success: same_layout },
+    Edge { from: 771, to: 772, login_success: same_layout },
+    Edge { from: 772, to: 773, login_success: same_layout },
+    Edge { from: 773, to: 774, login_success: same_layout },
+    Edge { from: 774, to: 775, login_success: same_layout },
 ];
 
-fn find(client_protocol: i32) -> Option<&'static dyn Translator> {
-    TRANSLATORS
-        .iter()
-        .copied()
-        .find(|t| t.client_protocol() == client_protocol)
+/// Shortest chain of edges from `from` to `to`, found by breadth-first
+/// search. Returns an empty list when `from == to`, and `None` when there is
+/// no route.
+pub fn shortest_path(edges: &[Edge], from: i32, to: i32) -> Option<Vec<&Edge>> {
+    if from == to {
+        return Some(Vec::new());
+    }
+    // parent[v] = index into `edges` used to reach v
+    let mut parent: HashMap<i32, usize> = HashMap::new();
+    let mut seen = vec![from];
+    let mut queue = VecDeque::from([from]);
+
+    while let Some(node) = queue.pop_front() {
+        for (i, e) in edges.iter().enumerate() {
+            if e.from != node || seen.contains(&e.to) {
+                continue;
+            }
+            seen.push(e.to);
+            parent.insert(e.to, i);
+            if e.to == to {
+                let mut chain = Vec::new();
+                let mut cur = to;
+                while cur != from {
+                    let idx = parent[&cur];
+                    chain.push(&edges[idx]);
+                    cur = edges[idx].from;
+                }
+                chain.reverse();
+                return Some(chain);
+            }
+            queue.push_back(e.to);
+        }
+    }
+    None
 }
 
-/// Native protocol to handle a client with, or `None` if unsupported.
+/// Native protocol to handle a client with, or `None` if no route exists.
 pub fn native_for(client_protocol: i32) -> Option<i32> {
-    if client_protocol == NATIVE {
-        return Some(NATIVE);
-    }
-    find(client_protocol).map(|t| t.native_protocol())
+    shortest_path(EDGES, NATIVE, client_protocol).map(|_| NATIVE)
 }
 
 /// Convert a native Login Success payload for the given client version.
-pub fn login_success(client_protocol: i32, native: &[u8]) -> Vec<u8> {
-    match find(client_protocol) {
-        Some(t) => t.login_success(native),
-        None => native.to_vec(),
-    }
+/// Returns `None` if the client can't be reached.
+pub fn login_success(client_protocol: i32, native: &[u8]) -> Option<Vec<u8>> {
+    let chain = shortest_path(EDGES, NATIVE, client_protocol)?;
+    Some(
+        chain
+            .iter()
+            .fold(native.to_vec(), |payload, edge| (edge.login_success)(&payload)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn native_passes_through() {
-        assert_eq!(login_success(767, &[1, 2, 3]), vec![1, 2, 3]);
-        assert_eq!(native_for(767), Some(767));
+    fn tag(p: &[u8]) -> Vec<u8> {
+        let mut v = p.to_vec();
+        v.push(0xAA);
+        v
     }
 
     #[test]
-    fn strips_trailing_bool_from_768_on() {
-        assert_eq!(login_success(768, &[1, 2, 0]), vec![1, 2]);
-        assert_eq!(login_success(775, &[9, 1]), vec![9]);
-        assert_eq!(native_for(775), Some(767));
+    fn native_is_empty_path() {
+        assert_eq!(shortest_path(EDGES, 767, 767).unwrap().len(), 0);
+        assert_eq!(login_success(767, &[1, 2, 3]), Some(vec![1, 2, 3]));
     }
 
     #[test]
-    fn unsupported_versions_are_rejected() {
+    fn direct_edge_is_one_hop() {
+        let path = shortest_path(EDGES, 767, 768).unwrap();
+        assert_eq!(path.len(), 1);
+        assert_eq!(login_success(768, &[1, 2, 0]), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn chained_versions_use_every_step() {
+        // 767 -> 775 has no direct edge, so the path is the full chain.
+        let path = shortest_path(EDGES, 767, 775).unwrap();
+        assert_eq!(path.len(), 8);
+        assert_eq!(login_success(775, &[9, 1]), Some(vec![9]));
+    }
+
+    #[test]
+    fn shortest_path_prefers_direct_edge() {
+        let edges = [
+            Edge { from: 1, to: 2, login_success: tag },
+            Edge { from: 2, to: 3, login_success: tag },
+            Edge { from: 3, to: 4, login_success: tag },
+            Edge { from: 1, to: 4, login_success: tag },
+        ];
+        let path = shortest_path(&edges, 1, 4).unwrap();
+        assert_eq!(path.len(), 1);
+        assert_eq!((path[0].from, path[0].to), (1, 4));
+    }
+
+    #[test]
+    fn unreachable_versions_are_rejected() {
         assert_eq!(native_for(776), None);
         assert_eq!(native_for(777), None);
         assert_eq!(native_for(47), None);
+        assert_eq!(login_success(776, &[1]), None);
     }
 }

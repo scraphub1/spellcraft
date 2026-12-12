@@ -99,8 +99,10 @@ async fn login(conn: &mut Connection, client_protocol: i32) -> io::Result<()> {
     }
 
     let uuid = protocol::offline_uuid(&login.name);
-    let native = proto.encode_login_success(&uuid, &login.name)?;
-    let payload = spellbook::login_success(client_protocol, &native);
+    let native_payload = proto.encode_login_success(&uuid, &login.name)?;
+    let Some(payload) = spellbook::login_success(client_protocol, &native_payload) else {
+        return Ok(());
+    };
     conn.send(proto.login_success_id(), &payload).await?;
 
     // Login Acknowledged (0x03) moves the client into the configuration state.
