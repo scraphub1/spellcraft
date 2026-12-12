@@ -7,6 +7,7 @@
 //! inventory changes. Chat and everything else are ignored.
 
 use crate::blocks;
+use crate::command;
 use crate::chunk;
 use crate::config::Config;
 use crate::registries::registry_index;
@@ -43,6 +44,7 @@ const PLAYER_REMOVE: i32 = 0x3D;
 const SET_SLOT: i32 = 0x15;
 const WINDOW_ITEMS: i32 = 0x13;
 const BLOCK_CHANGE: i32 = 0x09;
+const SYSTEM_CHAT: i32 = 0x6C;
 const ACKNOWLEDGE_DIGGING: i32 = 0x05;
 
 // Serverbound IDs, protocol 767.
@@ -59,6 +61,11 @@ const SB_CREATIVE_SLOT: i32 = 0x32;
 const SB_ARM_ANIMATION: i32 = 0x36;
 const SB_USE_ITEM: i32 = 0x39;
 const SB_BLOCK_PLACE: i32 = 0x38;
+const SB_CHAT_COMMAND: i32 = 0x04;
+const SB_CHAT_MESSAGE: i32 = 0x06;
+const SB_TAB_COMPLETE: i32 = 0x0B;
+const TAB_COMPLETE: i32 = 0x10;
+const DECLARE_COMMANDS: i32 = 0x11;
 
 /// Block dig statuses for dropping items and swapping hands (F key).
 const DIG_DROP_STACK: i32 = 3;
@@ -164,7 +171,7 @@ where
                 }
             }
             event = session.events.recv() => match event {
-                Ok(event) => show(w, &me, event).await?,
+                Ok(event) => show(w, roster, &me, event).await?,
                 // Fell behind the broadcast; the next events still arrive.
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -272,6 +279,35 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
             let hand = Reader::new(&packet.data).varint()?;
             roster.swing(id, hand == 1);
         }
+        SB_CHAT_MESSAGE => {
+            // Plain chat goes to everyone. The message is capped at 256 characters.
+            let text = Reader::new(&packet.data).string(256)?;
+            roster.broadcast(format!("<{}> {}", me.name, text));
+        }
+        SB_TAB_COMPLETE => {
+            let mut rd = Reader::new(&packet.data);
+            let transaction = rd.varint()?;
+            let text = rd.string(32767)?;
+            let c = command::completions(roster, roster.level(&me.name), &text);
+            let mut body = Writer::new();
+            body.varint(transaction);
+            body.varint(c.start as i32);
+            body.varint(c.length as i32);
+            body.varint(c.matches.len() as i32);
+            for name in &c.matches {
+                body.string(name);
+                body.bool(false); // no tooltip
+            }
+            write_packet(w, TAB_COMPLETE, &body.into_bytes()).await?;
+        }
+        SB_CHAT_COMMAND => {
+            // Commands answer only the sender.
+            let line = Reader::new(&packet.data).string(32767)?;
+            let level = roster.level(&me.name);
+            for reply in command::run(roster, &me.name, level, &line) {
+                send_system(w, &reply).await?;
+            }
+        }
         SB_TELEPORT_CONFIRM => {}
         _ => {} // chat, settings, and other input: ignored for now
     }
@@ -283,6 +319,18 @@ async fn send_ack<W: AsyncWrite + Unpin>(w: &mut W, sequence: i32) -> io::Result
     let mut body = Writer::new();
     body.varint(sequence);
     write_packet(w, ACKNOWLEDGE_DIGGING, &body.into_bytes()).await
+}
+
+/// Shows a chat line to a client. The text is a root string tag, which is
+/// how Minecraft writes a plain text component.
+async fn send_system<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result<()> {
+    let end = text.len().min(u16::MAX as usize);
+    let mut body = Writer::new();
+    body.bytes(&[0x08]); // TAG_String, unnamed root
+    body.u16(end as u16);
+    body.bytes(&text.as_bytes()[..end]);
+    body.bool(false); // not the action bar
+    write_packet(w, SYSTEM_CHAT, &body.into_bytes()).await
 }
 
 /// Tells a client a block now has this state.
@@ -370,6 +418,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     login.varint(0); // portal cooldown
     login.bool(false); // enforces secure chat
     write_packet(w, LOGIN, &login.into_bytes()).await?;
+    write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name))).await?;
 
     // Chunks load before the client shows the world.
     let mut event = Writer::new();
@@ -436,7 +485,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
 
 /// Reacts to a roster event about another player. Events about this player
 /// are already reflected in what the client has.
-async fn show<W: AsyncWrite + Unpin>(w: &mut W, me: &Player, event: Event) -> io::Result<()> {
+async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, event: Event) -> io::Result<()> {
     match event {
         Event::Joined(p) if p.entity_id != me.entity_id => {
             send_player_info(w, &[&p]).await?;
@@ -449,6 +498,11 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, me: &Player, event: Event) -> io
         }
         Event::Equipped(p) if p.entity_id != me.entity_id => send_equipment(w, &p).await,
         Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
+        Event::Chat(text) => send_system(w, &text).await,
+        Event::Permissions(name) if name == me.name => {
+            write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name))).await
+        }
+        Event::Permissions(_) => Ok(()),
         Event::Swung { entity_id, off_hand } if entity_id != me.entity_id => {
             let mut body = Writer::new();
             body.varint(entity_id);

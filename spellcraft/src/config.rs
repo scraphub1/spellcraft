@@ -5,6 +5,8 @@ pub struct Config {
     pub max_players: u32,
     /// Chunk radius sent to each player.
     pub view_distance: i32,
+    /// Operator levels by player name, applied when the server starts.
+    pub ops: Vec<(String, u8)>,
 }
 
 impl Default for Config {
@@ -14,6 +16,7 @@ impl Default for Config {
             motd: "Spellcraft".to_string(),
             max_players: 20,
             view_distance: 4,
+            ops: Vec::new(),
         }
     }
 }

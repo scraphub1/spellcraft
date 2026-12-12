@@ -3,6 +3,7 @@ mod configuration;
 mod registries;
 mod connection;
 mod armor;
+mod command;
 mod blocks;
 mod chunk;
 mod play;
@@ -17,7 +18,8 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let cfg = Arc::new(Config::default());
-    let roster = Arc::new(roster::Roster::new());
+    let roster = Arc::new(roster::Roster::new(&cfg.ops));
+    tokio::spawn(console(roster.clone()));
     println!("[spellbook] joinable protocols: {}", spellbook::joinable_summary());
     let listener = TcpListener::bind(&cfg.bind).await?;
     println!("spellcraft listening on {}", cfg.bind);
@@ -40,5 +42,21 @@ async fn main() -> io::Result<()> {
                 Err(e) => eprintln!("{addr}: {e}"),
             }
         });
+    }
+}
+
+/// Reads commands typed into the server's console. The console runs at the
+/// top operator level, and its replies go to standard output.
+async fn console(roster: Arc<roster::Roster>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim().trim_start_matches('/');
+        if line.is_empty() {
+            continue;
+        }
+        for reply in command::run(&roster, command::CONSOLE, command::CONSOLE_LEVEL, line) {
+            println!("{reply}");
+        }
     }
 }

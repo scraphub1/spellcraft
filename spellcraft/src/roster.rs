@@ -73,6 +73,10 @@ pub enum Event {
     Swung { entity_id: i32, off_hand: bool },
     /// A block changed to a new state. Everyone in the world sees it.
     BlockChanged { pos: BlockPos, state: u16 },
+    /// A chat line for everyone.
+    Chat(String),
+    /// A player's operator level changed, so their command tree must be resent.
+    Permissions(String),
     Left(Player),
 }
 
@@ -89,16 +93,21 @@ pub type SlotChange = (usize, Vec<u8>);
 
 pub struct Roster {
     players: Mutex<BTreeMap<i32, Player>>,
+    /// Operator levels by player name. Players without an entry are level 0.
+    privileges: Mutex<BTreeMap<String, u8>>,
     world: Mutex<World>,
     next_id: AtomicI32,
     events: broadcast::Sender<Event>,
 }
 
 impl Roster {
-    pub fn new() -> Self {
+    /// A roster with the given operator levels already set.
+    pub fn new(ops: &[(String, u8)]) -> Self {
         let (events, _) = broadcast::channel(256);
+        let privileges = ops.iter().filter(|(_, l)| *l > 0).cloned().collect();
         Self {
             players: Mutex::new(BTreeMap::new()),
+            privileges: Mutex::new(privileges),
             world: Mutex::new(World::blank("world")),
             next_id: AtomicI32::new(1),
             events,
@@ -107,6 +116,34 @@ impl Roster {
 
     fn players(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, Player>> {
         self.players.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The operator level of a player, by name. Zero if they have none.
+    pub fn level(&self, name: &str) -> u8 {
+        self.privileges.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied().unwrap_or(0)
+    }
+
+    /// Sets a player's operator level. Level 0 removes the entry.
+    pub fn set_level(&self, name: &str, level: u8) {
+        let mut privileges = self.privileges.lock().unwrap_or_else(|e| e.into_inner());
+        if level == 0 {
+            privileges.remove(name);
+        } else {
+            privileges.insert(name.to_string(), level);
+        }
+        let _ = self.events.send(Event::Permissions(name.to_string()));
+    }
+
+    /// Names of the players online, sorted.
+    pub fn player_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.players().values().map(|p| p.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// Sends a chat line to every session.
+    pub fn broadcast(&self, text: String) {
+        let _ = self.events.send(Event::Chat(text));
     }
 
     fn world(&self) -> std::sync::MutexGuard<'_, World> {
@@ -121,6 +158,12 @@ impl Roster {
     /// A copy of a chunk, for sending to a joining client.
     pub fn chunk(&self, pos: ChunkPos) -> Chunk {
         self.world().chunk(pos)
+    }
+
+    /// The state ID at a position.
+    #[cfg(test)]
+    pub fn block(&self, pos: BlockPos) -> u16 {
+        self.world().block(pos)
     }
 
     /// Sets a block and tells every session. Returns `false` if `pos` is
