@@ -1,0 +1,10 @@
+[package]
+name = "spellcraft"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+spell-proto = { path = "../spell-proto" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+md5 = "0.7"

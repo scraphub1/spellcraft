@@ -100,6 +100,10 @@ impl Writer {
         self.buf.extend_from_slice(b);
     }
 
+    pub fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     pub fn bool(&mut self, v: bool) {
         self.buf.push(v as u8);
     }

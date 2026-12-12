@@ -285,11 +285,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "spell-proto"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "spellbook"
+version = "0.1.0"
+dependencies = [
+ "spell-proto",
+ "tokio",
+]
+
+[[package]]
 name = "spellcraft"
 version = "0.1.0"
 dependencies = [
  "md5",
  "serde_json",
+ "spell-proto",
  "tokio",
 ]
 

@@ -1,6 +1,5 @@
 mod config;
 mod connection;
-mod net;
 mod protocol;
 
 use config::Config;
