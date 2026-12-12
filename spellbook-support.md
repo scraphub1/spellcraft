@@ -2,20 +2,22 @@
 
 Java Edition protocol numbers in descending order. The version names come from the `minecraft-data` package. Snapshots and pre-releases are left out.
 
-Spellbook currently translates nothing. Spellcraft handles protocol 767 natively, and every other row is unsupported for login. Status requests work for any protocol number, since the server echoes it back.
+Spellcraft handles protocol 767 (1.21.1) natively. Spellbook translates login for 768 through 775. Protocols 776 and 777 have no protocol data yet, so they can't be translated. Status requests work for any protocol number, since the server echoes it back.
+
+Joining needs the configuration and play states too. Those are not translated yet.
 
 | Protocol | Minecraft version | Support |
 |---------:|-------------------|---------|
-| 777 | 26.3 | Status only |
-| 776 | 26.2 | Status only |
-| 775 | 26.1.2 | Status only |
-| 774 | 1.21.11 | Status only |
-| 773 | 1.21.10 | Status only |
-| 772 | 1.21.8 | Status only |
-| 771 | 1.21.6 | Status only |
-| 770 | 1.21.5 | Status only |
-| 769 | 1.21.4 | Status only |
-| 768 | 1.21.3 | Status only |
+| 777 | 26.3 | Status only (no protocol data yet) |
+| 776 | 26.2 | Status only (no protocol data yet) |
+| 775 | 26.1.2 | Login (translated) |
+| 774 | 1.21.11 | Login (translated) |
+| 773 | 1.21.10 | Login (translated) |
+| 772 | 1.21.8 | Login (translated) |
+| 771 | 1.21.6 | Login (translated) |
+| 770 | 1.21.5 | Login (translated) |
+| 769 | 1.21.4 | Login (translated) |
+| 768 | 1.21.3 | Login (translated) |
 | 767 | 1.21.1 | Native (login) |
 | 766 | 1.20.6 | Status only |
 | 765 | 1.20.4 | Status only |
@@ -75,4 +77,4 @@ Some releases share a protocol number. `minecraft-data` lists only one name per 
 
 ## Adding a version
 
-Add a `Translator` in `spellbook` with the client protocol number and the native protocol it maps to. Then update the row in this table.
+Add a `Translator` in `spellbook` with the client protocol number and the native protocol it maps to, and implement `login_success` if the layout differs. Then update the row in this table.
