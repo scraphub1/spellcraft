@@ -100,10 +100,11 @@ async fn login(conn: &mut Connection, client_protocol: i32) -> io::Result<()> {
 
     let uuid = protocol::offline_uuid(&login.name);
     let native_payload = proto.encode_login_success(&uuid, &login.name)?;
-    let Some(payload) = spellbook::login_success(client_protocol, &native_payload) else {
+    let Some(payload) = spellbook::translate_login(&login.name, client_protocol, &native_payload) else {
         return Ok(());
     };
     conn.send(proto.login_success_id(), &payload).await?;
+    println!("{} login: sent login_finished (id {:#04x}, {} bytes)", login.name, proto.login_success_id(), payload.len());
 
     // Login Acknowledged (0x03) moves the client into the configuration state.
     let ack = conn.recv().await?;
@@ -112,10 +113,8 @@ async fn login(conn: &mut Connection, client_protocol: i32) -> io::Result<()> {
     }
 
     let route = spellbook::describe_route(client_protocol).unwrap_or_else(|| "unknown".into());
-    println!(
-        "{} joined: client protocol {client_protocol}, route {route}",
-        login.name
-    );
+    println!("{} login: acknowledged, client protocol {client_protocol}", login.name);
+    spellbook::log(&format!("{} joined via route {route}", login.name));
     // Configuration state is Milestone 3. The connection closes here for now.
     Ok(())
 }

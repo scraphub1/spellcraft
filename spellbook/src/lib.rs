@@ -38,6 +38,28 @@ fn same_layout(payload: &[u8]) -> Vec<u8> {
     payload.to_vec()
 }
 
+/// From 26.2 (776) Login Finished ends with a random 16-byte session UUID,
+/// version 4 format, after the profile.
+fn append_session_id(payload: &[u8]) -> Vec<u8> {
+    let mut out = payload.to_vec();
+    let mut id = random_uuid();
+    id[6] = id[6] & 0x0f | 0x40;
+    id[8] = id[8] & 0x3f | 0x80;
+    out.extend_from_slice(&id);
+    out
+}
+
+fn random_uuid() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = [0u8; 16];
+    for chunk in out.chunks_mut(8) {
+        let v = RandomState::new().build_hasher().finish().to_be_bytes();
+        chunk.copy_from_slice(&v);
+    }
+    out
+}
+
 /// All known translation steps. Add an edge for each pair of adjacent
 /// versions that has verified protocol data. Add a longer edge only if a
 /// direct conversion is cheaper than the chain.
@@ -50,7 +72,7 @@ pub static EDGES: &[Edge] = &[
     Edge { from: 772, to: 773, login_success: same_layout },
     Edge { from: 773, to: 774, login_success: same_layout },
     Edge { from: 774, to: 775, login_success: same_layout },
-    Edge { from: 775, to: 776, login_success: same_layout },
+    Edge { from: 775, to: 776, login_success: append_session_id },
     Edge { from: 776, to: 777, login_success: same_layout },
 ];
 
@@ -115,6 +137,35 @@ pub fn login_success(client_protocol: i32, native: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
+/// Prints a line tagged `[spellbook]`.
+pub fn log(msg: &str) {
+    println!("[spellbook] {msg}");
+}
+
+/// Translates a player's Login Finished payload for their client version and
+/// logs the route, the sizes, and both payloads in hex. Returns `None` if the
+/// client can't be reached.
+pub fn translate_login(player: &str, client_protocol: i32, native: &[u8]) -> Option<Vec<u8>> {
+    let route = describe_route(client_protocol);
+    let Some(route) = route else {
+        log(&format!("{player}: no route to protocol {client_protocol}, login refused"));
+        return None;
+    };
+    let out = login_success(client_protocol, native)?;
+    log(&format!(
+        "{player}: client protocol {client_protocol}, route {route}, login_finished {} -> {} bytes",
+        native.len(),
+        out.len()
+    ));
+    log(&format!("{player}: native payload {}", to_hex(native)));
+    log(&format!("{player}: sent payload    {}", to_hex(&out)));
+    Some(out)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,8 +213,18 @@ mod tests {
     #[test]
     fn newest_versions_are_reachable() {
         assert_eq!(shortest_path(EDGES, 767, 777).unwrap().len(), 10);
-        assert_eq!(login_success(777, &[9, 1]), Some(vec![9]));
         assert_eq!(native_for(776), Some(NATIVE));
+    }
+
+    #[test]
+    fn session_id_is_added_from_776_on() {
+        assert_eq!(login_success(775, &[9, 1]).unwrap().len(), 1);
+        let p776 = login_success(776, &[9, 1, 0]).unwrap();
+        assert_eq!(p776.len(), 2 + 16);
+        // The session UUID follows the 2 bytes left after the strict flag is dropped: version nibble at byte 6, variant at byte 8.
+        assert_eq!(p776[2 + 6] & 0xf0, 0x40, "version 4 UUID");
+        assert_eq!(p776[2 + 8] & 0xc0, 0x80, "RFC 4122 variant");
+        assert_eq!(login_success(777, &[9]).unwrap().len(), 17);
     }
 
     #[test]
