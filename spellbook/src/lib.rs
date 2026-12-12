@@ -95,6 +95,21 @@ pub fn native_for(client_protocol: i32) -> Option<i32> {
     shortest_path(EDGES, NATIVE, client_protocol).map(|_| NATIVE)
 }
 
+/// Human-readable route from the native version to a client, for logs.
+/// Example: "767 -> 768 -> 769 (2 steps)". Returns `None` if unreachable.
+pub fn describe_route(client_protocol: i32) -> Option<String> {
+    let chain = shortest_path(EDGES, NATIVE, client_protocol)?;
+    let mut hops = vec![NATIVE.to_string()];
+    hops.extend(chain.iter().map(|e| e.to.to_string()));
+    let steps = chain.len();
+    Some(format!(
+        "{} ({} step{})",
+        hops.join(" -> "),
+        steps,
+        if steps == 1 { "" } else { "s" }
+    ))
+}
+
 /// Convert a native Login Success payload for the given client version.
 /// Returns `None` if the client can't be reached.
 pub fn login_success(client_protocol: i32, native: &[u8]) -> Option<Vec<u8>> {
@@ -155,6 +170,14 @@ mod tests {
         assert_eq!(shortest_path(EDGES, 767, 777).unwrap().len(), 10);
         assert_eq!(login_success(777, &[9, 1]), Some(vec![9]));
         assert_eq!(native_for(776), Some(NATIVE));
+    }
+
+    #[test]
+    fn route_description_lists_hops() {
+        assert_eq!(describe_route(768).unwrap(), "767 -> 768 (1 step)");
+        assert_eq!(describe_route(767).unwrap(), "767 (0 steps)");
+        assert_eq!(describe_route(770).unwrap(), "767 -> 768 -> 769 -> 770 (3 steps)");
+        assert_eq!(describe_route(778), None);
     }
 
     #[test]

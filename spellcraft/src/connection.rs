@@ -111,7 +111,11 @@ async fn login(conn: &mut Connection, client_protocol: i32) -> io::Result<()> {
         return Ok(());
     }
 
-    println!("{} logged in ({}, offline uuid)", login.name, proto.name());
+    let route = spellbook::describe_route(client_protocol).unwrap_or_else(|| "unknown".into());
+    println!(
+        "{} joined: client protocol {client_protocol}, route {route}",
+        login.name
+    );
     // Configuration state is Milestone 3. The connection closes here for now.
     Ok(())
 }

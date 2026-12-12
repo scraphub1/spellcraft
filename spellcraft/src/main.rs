@@ -23,8 +23,11 @@ async fn main() -> io::Result<()> {
         };
         let cfg = cfg.clone();
         tokio::spawn(async move {
-            if let Err(e) = connection::handle(stream, cfg).await {
-                eprintln!("{addr}: {e}");
+            match connection::handle(stream, cfg).await {
+                Ok(()) => {}
+                // Clients that close early (status probes, scanners) are normal.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => eprintln!("{addr}: {e}"),
             }
         });
     }
