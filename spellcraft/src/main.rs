@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let cfg = Arc::new(Config::default());
+    println!("[spellbook] joinable protocols: {}", spellbook::joinable_summary());
     let listener = TcpListener::bind(&cfg.bind).await?;
     println!("spellcraft listening on {}", cfg.bind);
 

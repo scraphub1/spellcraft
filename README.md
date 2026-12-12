@@ -23,5 +23,6 @@ Connect in the Minecraft client to `localhost:25565`. Offline mode only.
 - [ ] Online mode (Mojang authentication)
 - [ ] Skins
 - [ ] Translators in spellbook for other versions
-- [ ] Configuration and play states
+- [x] Configuration state for 1.21.1
+- [ ] Play state for 1.21.1 (world, spawn, keep-alives)
 - [ ] Player tracking and visibility

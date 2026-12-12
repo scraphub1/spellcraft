@@ -37,15 +37,16 @@ where
     if mode == Mode::Online {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "online mode is not implemented yet"));
     }
-    if spellbook::native_for(client_protocol).is_none() {
-        log(&format!("unsupported protocol {client_protocol}, login refused"));
-        return Ok(None);
-    }
-
     let Some(name) = spellbook::read_login_start(r).await? else {
         return Ok(None);
     };
     log(&format!("{name} login start, protocol {client_protocol}, {mode:?} mode"));
+
+    if !spellbook::joinable(client_protocol) {
+        log(&format!("{name} refused: protocol {client_protocol} can't join yet"));
+        spellbook::send_disconnect(w, &spellbook::join_refusal(client_protocol)).await?;
+        return Ok(None);
+    }
 
     if !valid_name(&name) {
         log(&format!("{name} refused: invalid username"));

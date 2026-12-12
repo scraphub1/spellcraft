@@ -68,11 +68,11 @@ async fn status(conn: &mut Connection, client_protocol: i32, cfg: &Config) -> io
     // Status Request (0x00), empty payload.
     conn.recv().await?;
 
-    // Echo the client's protocol number so the server list marks it compatible.
-    // Clients from 735 on can log in. Joining still requires their configuration
-    // and play packets, which spellcraft doesn't send yet.
+    // Joinable clients get their own protocol number, so the server list shows
+    // them as compatible. Other versions get the native number and show as
+    // incompatible, because they can't join yet.
     let name = "Spellcraft";
-    let protocol = client_protocol;
+    let protocol = spellbook::advertised_protocol(client_protocol);
     let body = json!({
         "version": { "name": name, "protocol": protocol },
         "players": { "max": cfg.max_players, "online": 0 },

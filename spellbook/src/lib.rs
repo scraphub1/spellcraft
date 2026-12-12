@@ -35,18 +35,21 @@ pub struct Layout {
     pub session_id: bool,
     /// The client sends Login Acknowledged after Login Success.
     pub login_ack: bool,
+    /// Spellbook can translate this group's play state, so clients can join.
+    /// Only versions with `play: true` are advertised and accepted.
+    pub play: bool,
 }
 
 /// Supported layouts, oldest first. Every version from 735 (1.16) to 777
 /// (26.3) falls in one of these ranges.
 pub static LAYOUTS: &[Layout] = &[
-    Layout { first: 735, last: 758, properties: false, strict_error: false, session_id: false, login_ack: false },
-    Layout { first: 759, last: 763, properties: true, strict_error: false, session_id: false, login_ack: false },
-    Layout { first: 764, last: 765, properties: true, strict_error: false, session_id: false, login_ack: true },
-    Layout { first: 766, last: 766, properties: true, strict_error: true, session_id: false, login_ack: true },
-    Layout { first: 767, last: 767, properties: true, strict_error: true, session_id: false, login_ack: true },
-    Layout { first: 768, last: 775, properties: true, strict_error: false, session_id: false, login_ack: true },
-    Layout { first: 776, last: 777, properties: true, strict_error: false, session_id: true, login_ack: true },
+    Layout { first: 735, last: 758, properties: false, strict_error: false, session_id: false, login_ack: false, play: false },
+    Layout { first: 759, last: 763, properties: true, strict_error: false, session_id: false, login_ack: false, play: false },
+    Layout { first: 764, last: 765, properties: true, strict_error: false, session_id: false, login_ack: true, play: false },
+    Layout { first: 766, last: 766, properties: true, strict_error: true, session_id: false, login_ack: true, play: false },
+    Layout { first: 767, last: 767, properties: true, strict_error: true, session_id: false, login_ack: true, play: true },
+    Layout { first: 768, last: 775, properties: true, strict_error: false, session_id: false, login_ack: true, play: false },
+    Layout { first: 776, last: 777, properties: true, strict_error: false, session_id: true, login_ack: true, play: false },
 ];
 
 /// The layout a client version uses.
@@ -56,14 +59,99 @@ pub fn layout_for(client_protocol: i32) -> Option<&'static Layout> {
         .find(|l| (l.first..=l.last).contains(&client_protocol))
 }
 
-/// Native protocol to handle a client with, or `None` if unsupported.
+/// Whether clients of this version can join: login, configuration, and play
+/// all work. Spellbook refuses other versions at login and doesn't advertise them.
+pub fn joinable(client_protocol: i32) -> bool {
+    layout_for(client_protocol).is_some_and(|l| l.play)
+}
+
+/// Every version spellbook can currently let join, oldest first. This is
+/// discovered from the layouts, not listed by hand.
+pub fn joinable_versions() -> Vec<i32> {
+    LAYOUTS
+        .iter()
+        .filter(|l| l.play)
+        .flat_map(|l| l.first..=l.last)
+        .collect()
+}
+
+/// Native protocol to handle a joinable client with, or `None` if it can't join.
 pub fn native_for(client_protocol: i32) -> Option<i32> {
-    layout_for(client_protocol).map(|_| NATIVE)
+    joinable(client_protocol).then_some(NATIVE)
 }
 
 /// Whether the client sends Login Acknowledged, or `None` if unsupported.
 pub fn expects_login_ack(client_protocol: i32) -> Option<bool> {
     layout_for(client_protocol).map(|l| l.login_ack)
+}
+
+/// Protocol number to report in the server list for a client. A joinable
+/// client gets its own number so it shows as compatible. Any other client gets
+/// the native number, so it shows as incompatible and isn't offered this server.
+pub fn advertised_protocol(client_protocol: i32) -> i32 {
+    if joinable(client_protocol) {
+        client_protocol
+    } else {
+        NATIVE
+    }
+}
+
+/// Human-readable list of joinable versions for disconnect messages.
+pub fn joinable_summary() -> String {
+    let names: Vec<String> = joinable_versions().iter().map(|v| v.to_string()).collect();
+    names.join(", ")
+}
+
+/// Game version name for a protocol number, as Minecraft names it.
+/// `None` for numbers that aren't a known release, such as 740.
+pub fn version_name(protocol: i32) -> Option<&'static str> {
+    VERSION_NAMES.iter().find(|(p, _)| *p == protocol).map(|(_, n)| *n)
+}
+
+/// Release names for the protocol numbers in the supported range.
+static VERSION_NAMES: &[(i32, &str)] = &[
+    (735, "1.16"), (736, "1.16.1"), (751, "1.16.2"), (753, "1.16.3"), (754, "1.16.5"),
+    (755, "1.17"), (756, "1.17.1"), (757, "1.18.1"), (758, "1.18.2"),
+    (759, "1.19"), (760, "1.19.2"), (761, "1.19.3"), (762, "1.19.4"),
+    (763, "1.20.1"), (764, "1.20.2"), (765, "1.20.4"), (766, "1.20.6"),
+    (767, "1.21.1"), (768, "1.21.3"), (769, "1.21.4"), (770, "1.21.5"),
+    (771, "1.21.6"), (772, "1.21.8"), (773, "1.21.10"), (774, "1.21.11"),
+    (775, "26.1.2"), (776, "26.2"), (777, "26.3"),
+];
+
+/// Describes the joinable versions as ranges, for example "1.21 to 1.21.8". Contiguous protocol numbers form one
+/// range, and separate ranges are joined with commas.
+pub fn supported_range() -> String {
+    let versions = joinable_versions();
+    if versions.is_empty() {
+        return "no versions".to_string();
+    }
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for v in versions {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == v => *last = v,
+            _ => runs.push((v, v)),
+        }
+    }
+    runs.iter()
+        .map(|&(first, last)| {
+            let name = |p: i32| version_name(p).map(str::to_string).unwrap_or_else(|| p.to_string());
+            if first == last {
+                name(first)
+            } else {
+                format!("{} to {}", name(first), name(last))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The disconnect text for a client that can't join.
+pub fn join_refusal(client_protocol: i32) -> String {
+    let who = version_name(client_protocol)
+        .map(str::to_string)
+        .unwrap_or_else(|| client_protocol.to_string());
+    format!("version {who} not compatible. try any of these versions: {}", supported_range())
 }
 
 /// Route from the native version to a client, for logs.
@@ -187,12 +275,25 @@ mod tests {
     }
 
     #[test]
-    fn every_version_from_735_to_777_is_supported() {
+    fn every_version_from_735_to_777_has_a_layout() {
         for v in 735..=777 {
-            assert!(native_for(v).is_some(), "version {v}");
+            assert!(layout_for(v).is_some(), "version {v}");
         }
-        assert_eq!(native_for(734), None);
-        assert_eq!(native_for(778), None);
+        assert_eq!(layout_for(734).is_none(), true);
+        assert_eq!(layout_for(778).is_none(), true);
+    }
+
+    #[test]
+    fn only_joinable_versions_are_advertised() {
+        assert_eq!(joinable_versions(), vec![767]);
+        assert!(joinable(767));
+        assert!(!joinable(768));
+        assert!(!joinable(740));
+        assert_eq!(advertised_protocol(767), 767);
+        assert_eq!(advertised_protocol(776), NATIVE);
+        assert_eq!(advertised_protocol(47), NATIVE);
+        assert_eq!(native_for(776), None);
+        assert_eq!(native_for(767), Some(NATIVE));
     }
 
     #[test]
@@ -220,6 +321,20 @@ mod tests {
         assert_eq!(expects_login_ack(763), Some(false));
         assert_eq!(expects_login_ack(764), Some(true));
         assert_eq!(expects_login_ack(777), Some(true));
+    }
+
+    #[test]
+    fn supported_range_groups_contiguous_protocols() {
+        assert_eq!(supported_range(), "1.21.1");
+    }
+
+    #[test]
+    fn refusal_names_the_client_version() {
+        let msg = join_refusal(776);
+        assert!(msg.starts_with("version 26.2 not compatible"), "{msg}");
+        assert!(msg.ends_with("try any of these versions: 1.21.1"), "{msg}");
+        assert!(join_refusal(763).contains("1.20.1"));
+        assert!(join_refusal(47).starts_with("version 47 not compatible"));
     }
 
     #[test]
