@@ -54,10 +54,15 @@ async fn status(conn: &mut Connection, client_protocol: i32, cfg: &Config) -> io
     // Status Request (0x00), empty payload.
     conn.recv().await?;
 
-    // Report the client's version if we speak it; otherwise our newest.
-    let proto = protocol::lookup(client_protocol).unwrap_or(protocol::SUPPORTED[0]);
+    // Echo the client's protocol number so the server list marks it compatible.
+    // This only affects the server list. Joining still requires implementing
+    // that version's login, configuration, and play packets.
+    let (name, protocol) = match protocol::lookup(client_protocol) {
+        Some(p) => (p.name().to_string(), p.number()),
+        None => ("Spellcraft".to_string(), client_protocol),
+    };
     let body = json!({
-        "version": { "name": proto.name(), "protocol": proto.number() },
+        "version": { "name": name, "protocol": protocol },
         "players": { "max": cfg.max_players, "online": 0 },
         "description": { "text": cfg.motd }
     });
