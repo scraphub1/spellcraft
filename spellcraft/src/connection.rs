@@ -47,8 +47,17 @@ pub async fn handle(stream: TcpStream, cfg: Arc<Config>) -> io::Result<()> {
         1 => status(&mut conn, protocol_version, &cfg).await,
         2 => {
             let player = summoner::login(&mut conn.reader, &mut conn.writer, protocol_version, Mode::Offline).await?;
-            // Configuration and play states come next for a logged-in player.
-            let _ = player;
+            if let Some(player) = player {
+                if protocol_version == spellbook::NATIVE {
+                    if crate::configuration::run(&mut conn.reader, &mut conn.writer).await? {
+                        println!("[spellcraft] {} finished configuration; play is not implemented yet", player.name);
+                    } else {
+                        println!("[spellcraft] {} refused: missing core pack", player.name);
+                    }
+                } else {
+                    println!("[spellcraft] {} configuration for protocol {protocol_version} is not translated yet", player.name);
+                }
+            }
             Ok(())
         }
         _ => Ok(()),

@@ -1,4 +1,6 @@
 mod config;
+mod configuration;
+mod registries;
 mod connection;
 
 use config::Config;
