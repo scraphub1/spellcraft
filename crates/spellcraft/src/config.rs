@@ -8,7 +8,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            bind: "127.0.0.1:25575".to_string(),
+            bind: "0.0.0.0:25565".to_string(),
             motd: "Spellcraft".to_string(),
             max_players: 20,
         }

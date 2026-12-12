@@ -4,5 +4,3 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-spell-proto = { path = "../spell-proto" }
-tokio = { version = "1", features = ["full"] }

@@ -1,27 +1,24 @@
 # Spellcraft
 
-A Minecraft protocol server written in Rust.
+A Minecraft server written in Rust. One binary, one port.
 
-## Status
+## Crates
 
-- [x] VarInt and packet framing
-- [x] Status ping (server list)
-- [x] Offline-mode login (1.21)
-- [ ] Configuration state
-- [ ] Play state (flat world, movement, chat)
-- [ ] Compression and encryption
-- [ ] Additional protocol versions
-
-## Design
-
-Each Minecraft protocol version lives in `src/protocol/` as a module that
-implements the `Protocol` trait. The handshake's protocol number selects the
-implementation. Packet IDs and layouts that change between versions belong in
-that version's module, not in shared code.
+- `crates/spell-proto`: wire code (VarInt, framing, handshake).
+- `crates/spellbook`: version translation. Maps client protocol numbers to native ones.
+- `crates/spellcraft`: the server. Listens on 25565 and handles all clients.
 
 ## Run
 
-    cargo run
+    cargo run -p spellcraft
 
-Then add `localhost:25565` in the Minecraft client. Offline mode only: the
-server does not authenticate players.
+Connect in the Minecraft client to `localhost:25565`. Offline mode only.
+
+## Status
+
+- [x] Single listener, shared wire code
+- [x] Status ping for any client version
+- [x] Offline-mode login on protocol 767 (1.21)
+- [ ] Translators in spellbook for other versions
+- [ ] Configuration and play states
+- [ ] Player tracking and visibility

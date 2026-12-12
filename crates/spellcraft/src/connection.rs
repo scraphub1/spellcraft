@@ -80,8 +80,11 @@ async fn status(conn: &mut Connection, client_protocol: i32, cfg: &Config) -> io
 }
 
 async fn login(conn: &mut Connection, client_protocol: i32) -> io::Result<()> {
-    let Some(proto) = protocol::lookup(client_protocol) else {
+    let Some(native) = spellbook::native_for(client_protocol) else {
         eprintln!("unsupported protocol {client_protocol}; closing");
+        return Ok(());
+    };
+    let Some(proto) = protocol::lookup(native) else {
         return Ok(());
     };
 

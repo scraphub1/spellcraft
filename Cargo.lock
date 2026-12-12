@@ -294,10 +294,6 @@ dependencies = [
 [[package]]
 name = "spellbook"
 version = "0.1.0"
-dependencies = [
- "spell-proto",
- "tokio",
-]
 
 [[package]]
 name = "spellcraft"
@@ -306,6 +302,7 @@ dependencies = [
  "md5",
  "serde_json",
  "spell-proto",
+ "spellbook",
  "tokio",
 ]
 
