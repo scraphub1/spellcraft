@@ -4,8 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-incantation = { path = "../incantation" }
 spellbook = { path = "../spellbook" }
 tokio = { version = "1", features = ["io-util"] }
 md5 = "0.7"
-serde_json = "1"

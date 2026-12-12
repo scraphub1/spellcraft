@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 incantation = { path = "../incantation" }
+tokio = { version = "1", features = ["io-util"] }
+serde_json = "1"

@@ -1,21 +1,14 @@
 //! summoner: player logins.
 //!
-//! Offline mode is implemented. Online mode (Mojang authentication) and skins
-//! will be added here. Login Start has the player name first in every version
-//! from 735 on, so only the name is read. The packet that follows is built by
-//! spellbook for the client's layout.
+//! Decides who may join: offline or online mode, username rules, and UUIDs.
+//! The login packets themselves are version-specific, so spellbook reads and
+//! writes them. Online mode (Mojang authentication) and skins will be added
+//! here.
 
-use incantation::{read_packet, write_packet, Reader, Writer};
-use serde_json::json;
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub type Uuid = [u8; 16];
-
-const LOGIN_DISCONNECT: i32 = 0x00;
-const LOGIN_START: i32 = 0x00;
-const LOGIN_SUCCESS: i32 = 0x02;
-const LOGIN_ACK: i32 = 0x03;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -49,35 +42,26 @@ where
         return Ok(None);
     }
 
-    let start = read_packet(r).await?;
-    if start.id != LOGIN_START {
+    let Some(name) = spellbook::read_login_start(r).await? else {
         return Ok(None);
-    }
-    let name = Reader::new(&start.data).string(16)?;
+    };
     log(&format!("{name} login start, protocol {client_protocol}, {mode:?} mode"));
 
     if !valid_name(&name) {
         log(&format!("{name} refused: invalid username"));
-        let mut body = Writer::new();
-        body.string(&json!({ "text": "Invalid username" }).to_string());
-        write_packet(w, LOGIN_DISCONNECT, &body.into_bytes()).await?;
+        spellbook::send_disconnect(w, "Invalid username").await?;
         return Ok(None);
     }
 
     let uuid = offline_uuid(&name);
-    let Some(payload) = spellbook::translate_login(client_protocol, &uuid, &name) else {
+    if !spellbook::send_login_success(w, client_protocol, &uuid, &name).await? {
         return Ok(None);
-    };
-    write_packet(w, LOGIN_SUCCESS, &payload).await?;
-
-    // Clients before 1.20.2 send no Login Acknowledged and go straight to play.
-    if spellbook::expects_login_ack(client_protocol) == Some(true) {
-        let ack = read_packet(r).await?;
-        if ack.id != LOGIN_ACK {
-            log(&format!("{name} left before acknowledging login"));
-            return Ok(None);
-        }
     }
+    if !spellbook::read_login_ack(r, client_protocol).await? {
+        log(&format!("{name} left before acknowledging login"));
+        return Ok(None);
+    }
+
     log(&format!("{name} logged in"));
     Ok(Some(Player { name, uuid, mode }))
 }

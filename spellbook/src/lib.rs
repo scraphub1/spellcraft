@@ -10,7 +10,14 @@
 //! configuration state after login. Clients before that move straight to
 //! play, which spellcraft doesn't implement yet.
 
-use incantation::Writer;
+use incantation::{read_packet, write_packet, Reader, Writer};
+use std::io;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+const LOGIN_DISCONNECT: i32 = 0x00;
+const LOGIN_START: i32 = 0x00;
+const LOGIN_SUCCESS: i32 = 0x02;
+const LOGIN_ACK: i32 = 0x03;
 
 /// Protocol number spellcraft implements natively (Minecraft 1.21.1).
 pub const NATIVE: i32 = 767;
@@ -115,6 +122,58 @@ fn random_v4() -> [u8; 16] {
     out[6] = out[6] & 0x0f | 0x40;
     out[8] = out[8] & 0x3f | 0x80;
     out
+}
+
+/// Reads Login Start and returns the player name. Login Start has the name
+/// first in every supported version, so later fields are ignored. Returns
+/// `None` if the packet isn't Login Start.
+pub async fn read_login_start<R>(r: &mut R) -> io::Result<Option<String>>
+where
+    R: AsyncRead + Unpin,
+{
+    let packet = read_packet(r).await?;
+    if packet.id != LOGIN_START {
+        return Ok(None);
+    }
+    Ok(Some(Reader::new(&packet.data).string(16)?))
+}
+
+/// Sends Login Success for the client's layout. Returns `false`, sending
+/// nothing, if the client version isn't supported.
+pub async fn send_login_success<W>(w: &mut W, client_protocol: i32, uuid: &[u8; 16], name: &str) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Some(payload) = translate_login(client_protocol, uuid, name) else {
+        return Ok(false);
+    };
+    write_packet(w, LOGIN_SUCCESS, &payload).await?;
+    Ok(true)
+}
+
+/// Waits for Login Acknowledged when the client's layout has one. Returns
+/// `false` if the client sent something else. Clients before 1.20.2 send no
+/// acknowledgement and go straight to play, so this returns `true` for them
+/// without reading.
+pub async fn read_login_ack<R>(r: &mut R, client_protocol: i32) -> io::Result<bool>
+where
+    R: AsyncRead + Unpin,
+{
+    if expects_login_ack(client_protocol) != Some(true) {
+        return Ok(true);
+    }
+    let packet = read_packet(r).await?;
+    Ok(packet.id == LOGIN_ACK)
+}
+
+/// Sends a Login Disconnect with a plain-text reason.
+pub async fn send_disconnect<W>(w: &mut W, text: &str) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut body = Writer::new();
+    body.string(&serde_json::json!({ "text": text }).to_string());
+    write_packet(w, LOGIN_DISCONNECT, &body.into_bytes()).await
 }
 
 #[cfg(test)]
