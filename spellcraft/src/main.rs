@@ -3,6 +3,7 @@ mod configuration;
 mod registries;
 mod connection;
 mod armor;
+mod blocks;
 mod chunk;
 mod play;
 mod roster;

@@ -109,6 +109,15 @@ impl<'a> Reader<'a> {
         Ok(s.to_owned())
     }
 
+    /// A packed block position: x and z are 26-bit, y is 12-bit, all signed.
+    pub fn block_pos(&mut self) -> io::Result<(i32, i32, i32)> {
+        let v = self.i64()?;
+        let x = (v >> 38) as i32;
+        let z = ((v << 26) >> 38) as i32;
+        let y = ((v << 52) >> 52) as i32;
+        Ok((x, y, z))
+    }
+
     pub fn uuid(&mut self) -> io::Result<[u8; 16]> {
         let b = self.take(16)?;
         Ok(b.try_into().expect("take(16) returns 16 bytes"))
@@ -180,6 +189,12 @@ impl Writer {
     pub fn string(&mut self, s: &str) {
         self.varint(s.len() as i32);
         self.bytes(s.as_bytes());
+    }
+
+    /// A packed block position, the inverse of `Reader::block_pos`.
+    pub fn block_pos(&mut self, x: i32, y: i32, z: i32) {
+        let v = ((x as i64 & 0x3FF_FFFF) << 38) | ((z as i64 & 0x3FF_FFFF) << 12) | (y as i64 & 0xFFF);
+        self.i64(v);
     }
 
     pub fn uuid(&mut self, u: &[u8; 16]) {

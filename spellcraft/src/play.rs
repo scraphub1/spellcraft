@@ -6,13 +6,14 @@
 //! players, sends Keep Alive every 15 seconds, and applies the client's
 //! inventory changes. Chat and everything else are ignored.
 
+use crate::blocks;
 use crate::chunk;
 use crate::config::Config;
 use crate::registries::registry_index;
 use crate::roster::{self, Event, Player, Pose, Roster, Session, SlotChange};
 use crate::slot;
 use incantation::{read_packet, write_packet, Packet, Reader, Writer};
-use sanctum::{ChunkPos, World};
+use sanctum::{BlockPos, ChunkPos};
 use std::io;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -41,6 +42,8 @@ const PLAYER_INFO: i32 = 0x3E;
 const PLAYER_REMOVE: i32 = 0x3D;
 const SET_SLOT: i32 = 0x15;
 const WINDOW_ITEMS: i32 = 0x13;
+const BLOCK_CHANGE: i32 = 0x09;
+const ACKNOWLEDGE_DIGGING: i32 = 0x05;
 
 // Serverbound IDs, protocol 767.
 const SB_TELEPORT_CONFIRM: i32 = 0x00;
@@ -55,11 +58,16 @@ const SB_HELD_ITEM_SLOT: i32 = 0x2F;
 const SB_CREATIVE_SLOT: i32 = 0x32;
 const SB_ARM_ANIMATION: i32 = 0x36;
 const SB_USE_ITEM: i32 = 0x39;
+const SB_BLOCK_PLACE: i32 = 0x38;
 
 /// Block dig statuses for dropping items and swapping hands (F key).
 const DIG_DROP_STACK: i32 = 3;
 const DIG_DROP_ITEM: i32 = 4;
 const DIG_SWAP_HANDS: i32 = 6;
+
+/// Block dig statuses for breaking: start and finish. Creative breaks at once.
+const DIG_BREAK_START: i32 = 0;
+const DIG_BREAK_FINISH: i32 = 2;
 
 /// Entity animation IDs: swing main arm, swing off hand.
 const ANIMATION_SWING_MAIN: u8 = 0;
@@ -92,8 +100,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let world = World::blank("world");
-    let spawn = world.spawn;
+    let spawn = roster.spawn();
     let start = Pose {
         x: spawn.x as f64 + 0.5,
         y: spawn.y as f64,
@@ -106,20 +113,20 @@ where
     let entity_id = session.me.entity_id;
     println!("[spellcraft] {name} joined the world as entity {entity_id}");
 
-    let result = session_loop(reader, w, &world, cfg, roster, session).await;
+    let result = session_loop(reader, w, cfg, roster, session).await;
 
     roster.leave(entity_id);
     println!("[spellcraft] {name} left");
     result
 }
 
-async fn session_loop<R, W>(reader: R, w: &mut W, world: &World, cfg: &Config, roster: &Roster, mut session: Session) -> io::Result<()>
+async fn session_loop<R, W>(reader: R, w: &mut W, cfg: &Config, roster: &Roster, mut session: Session) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
     let mut me = session.me.clone();
-    send_join(w, world, cfg, &me, &session.others).await?;
+    send_join(w, roster, cfg, &me, &session.others).await?;
 
     let (tx, mut rx) = mpsc::channel::<Packet>(64);
     tokio::spawn(async move {
@@ -218,13 +225,23 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
             // Drops and the F key change the inventory on the server, so the client is updated to match.
             let mut rd = Reader::new(&packet.data);
             let status = rd.varint()?;
+            let (x, y, z) = rd.block_pos()?;
+            rd.u8()?; // face
+            let sequence = rd.varint()?;
             let changes = match status {
+                DIG_BREAK_START | DIG_BREAK_FINISH => {
+                    roster.set_block(BlockPos::new(x, y, z), sanctum::AIR);
+                    Vec::new()
+                }
                 DIG_DROP_STACK => roster.drop_held(id, true),
                 DIG_DROP_ITEM => roster.drop_held(id, false),
                 DIG_SWAP_HANDS => roster.swap_hands(id),
                 _ => Vec::new(),
             };
             sync_slots(w, roster, id, changes).await?;
+            if status == DIG_BREAK_START || status == DIG_BREAK_FINISH {
+                send_ack(w, sequence).await?;
+            }
         }
         SB_USE_ITEM => {
             // Hand 0 is the main hand. Right-clicking armour wears it.
@@ -232,6 +249,24 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
                 let changes = roster.wear_from_hand(id);
                 sync_slots(w, roster, id, changes).await?;
             }
+        }
+        SB_BLOCK_PLACE => {
+            // The block placed is the held item's block, on the face beside the clicked block.
+            let mut rd = Reader::new(&packet.data);
+            let hand = rd.varint()?;
+            let (x, y, z) = rd.block_pos()?;
+            let direction = rd.varint()?;
+            rd.skip(4 * 3 + 1)?; // cursor position and inside-block flag
+            let sequence = rd.varint()?;
+            let held = roster.item_in_hand(id, hand == 1);
+            let state = held
+                .as_deref()
+                .and_then(crate::roster::slot_item_id)
+                .and_then(blocks::block_for_item);
+            if let Some(state) = state {
+                roster.set_block(offset(BlockPos::new(x, y, z), direction), state);
+            }
+            send_ack(w, sequence).await?;
         }
         SB_ARM_ANIMATION => {
             let hand = Reader::new(&packet.data).varint()?;
@@ -241,6 +276,35 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
         _ => {} // chat, settings, and other input: ignored for now
     }
     Ok(())
+}
+
+/// Acknowledges a dig or place, so the client stops waiting on its prediction.
+async fn send_ack<W: AsyncWrite + Unpin>(w: &mut W, sequence: i32) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(sequence);
+    write_packet(w, ACKNOWLEDGE_DIGGING, &body.into_bytes()).await
+}
+
+/// Tells a client a block now has this state.
+async fn send_block_change<W: AsyncWrite + Unpin>(w: &mut W, pos: BlockPos, state: u16) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.block_pos(pos.x, pos.y, pos.z);
+    body.varint(state as i32);
+    write_packet(w, BLOCK_CHANGE, &body.into_bytes()).await
+}
+
+/// The block one step from `pos` on the given face. Faces are numbered as in
+/// Minecraft: down, up, north, south, west, east.
+fn offset(pos: BlockPos, face: i32) -> BlockPos {
+    match face {
+        0 => BlockPos::new(pos.x, pos.y - 1, pos.z),
+        1 => BlockPos::new(pos.x, pos.y + 1, pos.z),
+        2 => BlockPos::new(pos.x, pos.y, pos.z - 1),
+        3 => BlockPos::new(pos.x, pos.y, pos.z + 1),
+        4 => BlockPos::new(pos.x - 1, pos.y, pos.z),
+        5 => BlockPos::new(pos.x + 1, pos.y, pos.z),
+        _ => pos,
+    }
 }
 
 /// Sends the client the slots the server changed, so it matches.
@@ -277,7 +341,7 @@ fn read_movement(id: i32, data: &[u8], current: Pose) -> io::Result<Option<Pose>
 }
 
 /// Sends everything a client needs before it can see the world.
-async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config, me: &Player, others: &[Player]) -> io::Result<()> {
+async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Config, me: &Player, others: &[Player]) -> io::Result<()> {
     let overworld = registry_index("minecraft:dimension_type", OVERWORLD)
         .ok_or_else(|| io::Error::other("overworld missing from registry"))?;
     let plains = registry_index("minecraft:worldgen/biome", PLAINS)
@@ -313,7 +377,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     event.f32(0.0);
     write_packet(w, GAME_STATE_CHANGE, &event.into_bytes()).await?;
 
-    let spawn_chunk = world.spawn.chunk();
+    let spawn_chunk = roster.spawn().chunk();
     let mut center = Writer::new();
     center.varint(spawn_chunk.x);
     center.varint(spawn_chunk.z);
@@ -325,7 +389,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     for dz in -radius..=radius {
         for dx in -radius..=radius {
             let pos = ChunkPos { x: spawn_chunk.x + dx, z: spawn_chunk.z + dz };
-            let chunk = world.chunk(pos);
+            let chunk = roster.chunk(pos);
             write_packet(w, MAP_CHUNK, &chunk::map_chunk(&chunk, plains)?).await?;
             write_packet(w, UPDATE_LIGHT, &chunk::update_light(&chunk)).await?;
             sent += 1;
@@ -335,7 +399,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     batch.varint(sent);
     write_packet(w, CHUNK_BATCH_FINISHED, &batch.into_bytes()).await?;
 
-    let spawn = world.spawn;
+    let spawn = roster.spawn();
     let mut spawn_pos = Writer::new();
     spawn_pos.i64(pack_position(spawn.x, spawn.y, spawn.z));
     spawn_pos.f32(0.0);
@@ -384,6 +448,7 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, me: &Player, event: Event) -> io
             send_head_rotation(w, &p).await
         }
         Event::Equipped(p) if p.entity_id != me.entity_id => send_equipment(w, &p).await,
+        Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
         Event::Swung { entity_id, off_hand } if entity_id != me.entity_id => {
             let mut body = Writer::new();
             body.varint(entity_id);
@@ -518,6 +583,17 @@ fn pack_position(x: i32, y: i32, z: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faces_step_to_the_neighbouring_block() {
+        let p = BlockPos::new(0, 64, 0);
+        assert_eq!(offset(p, 0), BlockPos::new(0, 63, 0));
+        assert_eq!(offset(p, 1), BlockPos::new(0, 65, 0));
+        assert_eq!(offset(p, 2), BlockPos::new(0, 64, -1));
+        assert_eq!(offset(p, 3), BlockPos::new(0, 64, 1));
+        assert_eq!(offset(p, 4), BlockPos::new(-1, 64, 0));
+        assert_eq!(offset(p, 5), BlockPos::new(1, 64, 0));
+    }
 
     #[test]
     fn position_packs_like_minecraft() {

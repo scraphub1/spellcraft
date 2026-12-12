@@ -6,6 +6,7 @@
 //! them to the client, so both sides keep the same items.
 
 use crate::armor;
+use sanctum::{BlockPos, Chunk, ChunkPos, World};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
@@ -70,6 +71,8 @@ pub enum Event {
     Equipped(Player),
     /// A player swung an arm: `off_hand` is true for the off hand.
     Swung { entity_id: i32, off_hand: bool },
+    /// A block changed to a new state. Everyone in the world sees it.
+    BlockChanged { pos: BlockPos, state: u16 },
     Left(Player),
 }
 
@@ -86,6 +89,7 @@ pub type SlotChange = (usize, Vec<u8>);
 
 pub struct Roster {
     players: Mutex<BTreeMap<i32, Player>>,
+    world: Mutex<World>,
     next_id: AtomicI32,
     events: broadcast::Sender<Event>,
 }
@@ -95,6 +99,7 @@ impl Roster {
         let (events, _) = broadcast::channel(256);
         Self {
             players: Mutex::new(BTreeMap::new()),
+            world: Mutex::new(World::blank("world")),
             next_id: AtomicI32::new(1),
             events,
         }
@@ -102,6 +107,38 @@ impl Roster {
 
     fn players(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, Player>> {
         self.players.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.world.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where players spawn.
+    pub fn spawn(&self) -> BlockPos {
+        self.world().spawn
+    }
+
+    /// A copy of a chunk, for sending to a joining client.
+    pub fn chunk(&self, pos: ChunkPos) -> Chunk {
+        self.world().chunk(pos)
+    }
+
+    /// Sets a block and tells every session. Returns `false` if `pos` is
+    /// outside the world.
+    pub fn set_block(&self, pos: BlockPos, state: u16) -> bool {
+        let mut world = self.world();
+        let Some(old) = world.set_block(pos, state) else { return false };
+        if old != state {
+            let _ = self.events.send(Event::BlockChanged { pos, state });
+        }
+        true
+    }
+
+    /// A copy of the item in a player's main or off hand.
+    pub fn item_in_hand(&self, entity_id: i32, off_hand: bool) -> Option<Vec<u8>> {
+        self.players().get(&entity_id).map(|p| {
+            if off_hand { p.off_hand().to_vec() } else { p.main_hand().to_vec() }
+        })
     }
 
     /// Adds a player with an empty inventory. The receiver is subscribed before
