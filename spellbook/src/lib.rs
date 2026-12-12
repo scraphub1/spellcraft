@@ -224,7 +224,7 @@ mod tests {
         // The session UUID follows the 2 bytes left after the strict flag is dropped: version nibble at byte 6, variant at byte 8.
         assert_eq!(p776[2 + 6] & 0xf0, 0x40, "version 4 UUID");
         assert_eq!(p776[2 + 8] & 0xc0, 0x80, "RFC 4122 variant");
-        assert_eq!(login_success(777, &[9]).unwrap().len(), 17);
+        assert_eq!(login_success(777, &[9]).unwrap().len(), 16);
     }
 
     #[test]
