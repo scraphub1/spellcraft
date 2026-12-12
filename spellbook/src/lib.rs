@@ -96,18 +96,12 @@ pub fn native_for(client_protocol: i32) -> Option<i32> {
 }
 
 /// Human-readable route from the native version to a client, for logs.
-/// Example: "767 -> 768 -> 769 (2 steps)". Returns `None` if unreachable.
+/// Example: "767 -> 768 -> 769". Returns `None` if unreachable.
 pub fn describe_route(client_protocol: i32) -> Option<String> {
     let chain = shortest_path(EDGES, NATIVE, client_protocol)?;
     let mut hops = vec![NATIVE.to_string()];
     hops.extend(chain.iter().map(|e| e.to.to_string()));
-    let steps = chain.len();
-    Some(format!(
-        "{} ({} step{})",
-        hops.join(" -> "),
-        steps,
-        if steps == 1 { "" } else { "s" }
-    ))
+    Some(hops.join(" -> "))
 }
 
 /// Convert a native Login Success payload for the given client version.
@@ -174,9 +168,9 @@ mod tests {
 
     #[test]
     fn route_description_lists_hops() {
-        assert_eq!(describe_route(768).unwrap(), "767 -> 768 (1 step)");
-        assert_eq!(describe_route(767).unwrap(), "767 (0 steps)");
-        assert_eq!(describe_route(770).unwrap(), "767 -> 768 -> 769 -> 770 (3 steps)");
+        assert_eq!(describe_route(768).unwrap(), "767 -> 768");
+        assert_eq!(describe_route(767).unwrap(), "767");
+        assert_eq!(describe_route(770).unwrap(), "767 -> 768 -> 769 -> 770");
         assert_eq!(describe_route(778), None);
     }
 
