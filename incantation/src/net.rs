@@ -50,6 +50,20 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
+    pub fn bool(&mut self) -> io::Result<bool> {
+        Ok(self.u8()? != 0)
+    }
+
+    pub fn f32(&mut self) -> io::Result<f32> {
+        let b = self.take(4)?;
+        Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn f64(&mut self) -> io::Result<f64> {
+        let b = self.take(8)?;
+        Ok(f64::from_be_bytes(b.try_into().expect("take(8) returns 8 bytes")))
+    }
+
     pub fn i64(&mut self) -> io::Result<i64> {
         let b = self.take(8)?;
         Ok(i64::from_be_bytes(b.try_into().expect("take(8) returns 8 bytes")))

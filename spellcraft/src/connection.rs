@@ -1,6 +1,7 @@
 //! Per-connection state machine: Handshake -> Status | Login.
 
 use crate::config::Config;
+use crate::roster::Roster;
 use incantation::{read_packet, write_packet, Packet, Reader, Writer};
 use serde_json::json;
 use std::io;
@@ -29,7 +30,7 @@ impl Connection {
     }
 }
 
-pub async fn handle(stream: TcpStream, cfg: Arc<Config>) -> io::Result<()> {
+pub async fn handle(stream: TcpStream, cfg: Arc<Config>, roster: Arc<Roster>) -> io::Result<()> {
     let mut conn = Connection::new(stream);
 
     // Handshake (0x00): protocol VarInt, server address, port, next state VarInt.
@@ -51,7 +52,7 @@ pub async fn handle(stream: TcpStream, cfg: Arc<Config>) -> io::Result<()> {
             if let Some(player) = player {
                 if protocol_version == spellbook::NATIVE {
                     if crate::configuration::run(&mut reader, &mut writer).await? {
-                        crate::play::run(reader, &mut writer, &player.name, &cfg).await?;
+                        crate::play::run(reader, &mut writer, &player.name, player.uuid, &cfg, &roster).await?;
                     } else {
                         println!("[spellcraft] {} refused: missing core pack", player.name);
                     }

@@ -2,8 +2,10 @@ mod config;
 mod configuration;
 mod registries;
 mod connection;
+mod armor;
 mod chunk;
 mod play;
+mod roster;
 
 use config::Config;
 use std::io;
@@ -13,6 +15,7 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let cfg = Arc::new(Config::default());
+    let roster = Arc::new(roster::Roster::new());
     println!("[spellbook] joinable protocols: {}", spellbook::joinable_summary());
     let listener = TcpListener::bind(&cfg.bind).await?;
     println!("spellcraft listening on {}", cfg.bind);
@@ -26,8 +29,9 @@ async fn main() -> io::Result<()> {
             }
         };
         let cfg = cfg.clone();
+        let roster = roster.clone();
         tokio::spawn(async move {
-            match connection::handle(stream, cfg).await {
+            match connection::handle(stream, cfg, roster).await {
                 Ok(()) => {}
                 // Clients that close early (status probes, scanners) are normal.
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}

@@ -1,19 +1,21 @@
 //! Play state for protocol 767 (1.21.1): joins a player into a blank world.
 //!
 //! On join the server sends Login (Play), the spawn chunks, the player's
-//! position, and abilities. It then sends Keep Alive every 15 seconds and
-//! reads the client's replies. Client movement, chat, and everything else
-//! are read and ignored, so the player can't change the world yet.
+//! position, the tab list, and every other player as an entity. Then it
+//! relays movement between players, sends Keep Alive every 15 seconds, and
+//! reads the client's replies. Chat and everything else are ignored.
 
 use crate::chunk;
 use crate::config::Config;
 use crate::registries::registry_index;
-use incantation::{read_packet, write_packet, Packet, Writer};
+use crate::roster::{worn_index, Event, Player, Pose, Roster, Session, HOTBAR_SIZE};
+
+use incantation::{read_packet, write_packet, Packet, Reader, Writer};
 use sanctum::{ChunkPos, World};
 use std::io;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::interval;
 
 // Clientbound IDs, protocol 767.
@@ -28,10 +30,51 @@ const UPDATE_VIEW_POSITION: i32 = 0x54;
 const SPAWN_POSITION: i32 = 0x56;
 const CHUNK_BATCH_START: i32 = 0x0D;
 const CHUNK_BATCH_FINISHED: i32 = 0x0C;
+const SPAWN_ENTITY: i32 = 0x01;
+const ENTITY_TELEPORT: i32 = 0x70;
+const ENTITY_DESTROY: i32 = 0x42;
+const PLAYER_INFO: i32 = 0x3E;
+const PLAYER_REMOVE: i32 = 0x3D;
+const ENTITY_HEAD_ROTATION: i32 = 0x48;
+const ENTITY_ANIMATION: i32 = 0x03;
+const SET_SLOT: i32 = 0x15;
+const ENTITY_EQUIPMENT: i32 = 0x5B;
 
 // Serverbound IDs, protocol 767.
-const SERVERBOUND_TELEPORT_CONFIRM: i32 = 0x00;
-const SERVERBOUND_KEEP_ALIVE: i32 = 0x18;
+const SB_TELEPORT_CONFIRM: i32 = 0x00;
+const SB_POSITION: i32 = 0x1A;
+const SB_POSITION_LOOK: i32 = 0x1B;
+const SB_LOOK: i32 = 0x1C;
+const SB_FLYING: i32 = 0x1D;
+const SB_KEEP_ALIVE: i32 = 0x18;
+const SB_HELD_ITEM_SLOT: i32 = 0x2F;
+const SB_ARM_ANIMATION: i32 = 0x36;
+const SB_BLOCK_DIG: i32 = 0x24;
+const SB_USE_ITEM: i32 = 0x39;
+const SB_CREATIVE_SLOT: i32 = 0x32;
+
+/// Block dig statuses for dropping items and swapping hands (F key).
+const DIG_DROP_STACK: i32 = 3;
+const DIG_DROP_ITEM: i32 = 4;
+const DIG_SWAP_HANDS: i32 = 6;
+
+/// Entity animation IDs: swing main arm, swing off hand.
+const ANIMATION_SWING_MAIN: u8 = 0;
+const ANIMATION_SWING_OFF: u8 = 3;
+
+/// Off hand inventory slot.
+const OFF_HAND_SLOT: i16 = 45;
+
+/// Creative inventory slots 36 to 44 are the hotbar.
+const HOTBAR_FIRST_SLOT: i16 = 36;
+/// Largest raw Slot we'll relay to other players.
+const MAX_SLOT_BYTES: usize = 1024;
+
+/// Entity type ID for `minecraft:player` in 1.21.1.
+const ENTITY_TYPE_PLAYER: i32 = 128;
+
+/// Player info actions: add player, update game mode, update listed.
+const INFO_ADD_GAMEMODE_LISTED: u8 = 0x01 | 0x04 | 0x08;
 
 /// Game event 13: the client waits for chunks before showing the world.
 const EVENT_LEVEL_CHUNKS_LOAD_START: u8 = 13;
@@ -39,7 +82,6 @@ const EVENT_LEVEL_CHUNKS_LOAD_START: u8 = 13;
 const GAMEMODE_CREATIVE: i8 = 1;
 const OVERWORLD: &str = "minecraft:overworld";
 const PLAINS: &str = "minecraft:plains";
-const PLAYER_ENTITY_ID: i32 = 1;
 const TELEPORT_ID: i32 = 1;
 
 /// Player abilities: invulnerable, flying, allow flying, creative.
@@ -48,16 +90,41 @@ const ABILITIES_HOVER: i8 = 0x0F;
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Joins the player and runs play until they disconnect or stop answering
-/// keep-alives. `reader` is moved into a task that forwards packets.
-pub async fn run<R, W>(reader: R, w: &mut W, name: &str, cfg: &Config) -> io::Result<()>
+/// Joins the player, runs their session until they leave, and removes them
+/// from the roster. `reader` is moved into a task that forwards packets.
+pub async fn run<R, W>(reader: R, w: &mut W, name: &str, uuid: [u8; 16], cfg: &Config, roster: &Roster) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
     let world = World::blank("world");
-    send_join(w, &world, cfg).await?;
-    println!("[spellcraft] {name} joined the world");
+    let spawn = world.spawn;
+    let start = Pose {
+        x: spawn.x as f64 + 0.5,
+        y: spawn.y as f64,
+        z: spawn.z as f64 + 0.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: false,
+    };
+    let session = roster.join(name, uuid, start);
+    let entity_id = session.me.entity_id;
+    println!("[spellcraft] {name} joined the world as entity {entity_id}");
+
+    let result = session_loop(reader, w, &world, cfg, roster, session).await;
+
+    roster.leave(entity_id);
+    println!("[spellcraft] {name} left");
+    result
+}
+
+async fn session_loop<R, W>(reader: R, w: &mut W, world: &World, cfg: &Config, roster: &Roster, mut session: Session) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    let mut me = session.me.clone();
+    send_join(w, world, cfg, &me, &session.others).await?;
 
     let (tx, mut rx) = mpsc::channel::<Packet>(64);
     tokio::spawn(async move {
@@ -78,7 +145,7 @@ where
         tokio::select! {
             _ = ticker.tick() => {
                 if last_reply.elapsed() > KEEP_ALIVE_TIMEOUT {
-                    println!("[spellcraft] {name} timed out");
+                    println!("[spellcraft] {} timed out", me.name);
                     break;
                 }
                 next_id += 1;
@@ -87,23 +154,100 @@ where
                 write_packet(w, KEEP_ALIVE, &body.into_bytes()).await?;
             }
             packet = rx.recv() => {
-                let Some(packet) = packet else {
-                    println!("[spellcraft] {name} left");
-                    break;
-                };
+                let Some(packet) = packet else { break };
                 match packet.id {
-                    SERVERBOUND_KEEP_ALIVE => last_reply = Instant::now(),
-                    SERVERBOUND_TELEPORT_CONFIRM => {}
-                    _ => {} // movement, chat, settings: read and ignored for now
+                    SB_KEEP_ALIVE => last_reply = Instant::now(),
+                    SB_POSITION | SB_POSITION_LOOK | SB_LOOK | SB_FLYING => {
+                        if let Some(pose) = read_movement(packet.id, &packet.data, me.pose)? {
+                            me.pose = pose;
+                            roster.moved(me.entity_id, pose);
+                        }
+                    }
+                    SB_BLOCK_DIG => {
+                        let status = Reader::new(&packet.data).varint()?;
+                        match status {
+                            DIG_DROP_STACK => roster.drop_held(me.entity_id, true),
+                            DIG_DROP_ITEM => roster.drop_held(me.entity_id, false),
+                            DIG_SWAP_HANDS => {
+                                // The client waits for the server, so send the new hand contents.
+                                if let Some((held, main, off)) = roster.swap_hands(me.entity_id) {
+                                    send_slot(w, HOTBAR_FIRST_SLOT + held as i16, &main).await?;
+                                    send_slot(w, OFF_HAND_SLOT, &off).await?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    SB_USE_ITEM => {
+                        // Hand 0 is the main hand; right-click on armor wears it.
+                        if Reader::new(&packet.data).varint()? == 0 {
+                            roster.wear_from_hand(me.entity_id);
+                        }
+                    }
+                    SB_ARM_ANIMATION => {
+                        let hand = Reader::new(&packet.data).varint()?;
+                        roster.swing(me.entity_id, hand == 1);
+                    }
+                    SB_HELD_ITEM_SLOT => {
+                        let slot = Reader::new(&packet.data).u16()? as usize;
+                        if slot < HOTBAR_SIZE {
+                            roster.set_held(me.entity_id, slot);
+                        }
+                    }
+                    SB_CREATIVE_SLOT => {
+                        let mut rd = Reader::new(&packet.data);
+                        let slot = rd.u16()? as i16;
+                        let item = &packet.data[rd.position()..];
+                        let index = slot - HOTBAR_FIRST_SLOT;
+                        if item.len() > MAX_SLOT_BYTES {
+                            // Too large to relay.
+                        } else if (0..HOTBAR_SIZE as i16).contains(&index) {
+                            roster.set_hotbar(me.entity_id, index as usize, item.to_vec());
+                        } else if let Some(worn) = worn_index(slot) {
+                            roster.set_worn(me.entity_id, worn, item.to_vec());
+                        }
+                    }
+                    SB_TELEPORT_CONFIRM => {}
+                    _ => {} // chat, settings, and other input: ignored for now
                 }
+            }
+            event = session.events.recv() => match event {
+                Ok(event) => show(w, &me, event).await?,
+                // Fell behind the broadcast; the next events still arrive.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     }
     Ok(())
 }
 
-/// Sends everything a client needs before it can see the world.
-async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config) -> io::Result<()> {
+/// Applies a movement packet to a pose. Returns `None` for packets that
+/// don't change position or look.
+fn read_movement(id: i32, data: &[u8], current: Pose) -> io::Result<Option<Pose>> {
+    let mut rd = Reader::new(data);
+    let pose = match id {
+        SB_POSITION => {
+            let (x, y, z) = (rd.f64()?, rd.f64()?, rd.f64()?);
+            Pose { x, y, z, on_ground: rd.bool()?, ..current }
+        }
+        SB_POSITION_LOOK => {
+            let (x, y, z) = (rd.f64()?, rd.f64()?, rd.f64()?);
+            let (yaw, pitch) = (rd.f32()?, rd.f32()?);
+            Pose { x, y, z, yaw, pitch, on_ground: rd.bool()? }
+        }
+        SB_LOOK => {
+            let (yaw, pitch) = (rd.f32()?, rd.f32()?);
+            Pose { yaw, pitch, on_ground: rd.bool()?, ..current }
+        }
+        SB_FLYING => Pose { on_ground: rd.bool()?, ..current },
+        _ => return Ok(None),
+    };
+    Ok(Some(pose))
+}
+
+/// Sends the world to a client that joins, including every other player.
+async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config, me: &Player, others: &[Player]) -> io::Result<()> {
     let overworld = registry_index("minecraft:dimension_type", OVERWORLD)
         .ok_or_else(|| io::Error::other("overworld missing from registry"))?;
     let plains = registry_index("minecraft:worldgen/biome", PLAINS)
@@ -111,7 +255,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
 
     // Login (Play).
     let mut login = Writer::new();
-    login.i32(PLAYER_ENTITY_ID);
+    login.i32(me.entity_id);
     login.bool(false); // hardcore
     login.varint(1);
     login.string(OVERWORLD);
@@ -121,7 +265,6 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     login.bool(false); // reduced debug info
     login.bool(true); // respawn screen
     login.bool(false); // limited crafting
-    // Spawn info.
     login.varint(overworld);
     login.string(OVERWORLD);
     login.i64(0); // hashed seed
@@ -162,7 +305,6 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     batch.varint(sent);
     write_packet(w, CHUNK_BATCH_FINISHED, &batch.into_bytes()).await?;
 
-    // Spawn point and where the player stands.
     let spawn = world.spawn;
     let mut spawn_pos = Writer::new();
     spawn_pos.i64(pack_position(spawn.x, spawn.y, spawn.z));
@@ -170,11 +312,11 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     write_packet(w, SPAWN_POSITION, &spawn_pos.into_bytes()).await?;
 
     let mut pos = Writer::new();
-    pos.f64(spawn.x as f64 + 0.5);
-    pos.f64(spawn.y as f64);
-    pos.f64(spawn.z as f64 + 0.5);
-    pos.f32(0.0); // yaw
-    pos.f32(0.0); // pitch
+    pos.f64(me.pose.x);
+    pos.f64(me.pose.y);
+    pos.f64(me.pose.z);
+    pos.f32(me.pose.yaw);
+    pos.f32(me.pose.pitch);
     pos.u8(0); // absolute position on every axis
     pos.varint(TELEPORT_ID);
     write_packet(w, SYNC_POSITION, &pos.into_bytes()).await?;
@@ -184,7 +326,139 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     abilities.f32(0.05); // flying speed
     abilities.f32(0.1); // walking speed
     write_packet(w, PLAYER_ABILITIES, &abilities.into_bytes()).await?;
+
+    // Tab list and entities: everyone who is here, including this player.
+    let mut listed: Vec<&Player> = others.iter().collect();
+    listed.push(me);
+    send_player_info(w, &listed).await?;
+    for other in others {
+        send_spawn(w, other).await?;
+        send_equipment(w, other).await?;
+    }
     Ok(())
+}
+
+/// Reacts to a roster event about another player. Events about this player
+/// are already reflected in what the client has.
+async fn show<W: AsyncWrite + Unpin>(w: &mut W, me: &Player, event: Event) -> io::Result<()> {
+    match event {
+        Event::Joined(p) if p.entity_id != me.entity_id => {
+            send_player_info(w, &[&p]).await?;
+            send_spawn(w, &p).await?;
+            send_equipment(w, &p).await
+        }
+        Event::Moved(p) if p.entity_id != me.entity_id => {
+            send_teleport(w, &p).await?;
+            send_head_rotation(w, &p).await
+        }
+        Event::Equipped(p) if p.entity_id != me.entity_id => send_equipment(w, &p).await,
+        Event::Swung { entity_id, off_hand } if entity_id != me.entity_id => {
+            let mut body = Writer::new();
+            body.varint(entity_id);
+            body.u8(if off_hand { ANIMATION_SWING_OFF } else { ANIMATION_SWING_MAIN });
+            write_packet(w, ENTITY_ANIMATION, &body.into_bytes()).await
+        }
+        Event::Left(p) if p.entity_id != me.entity_id => {
+            let mut body = Writer::new();
+            body.varint(1);
+            body.uuid(&p.uuid);
+            write_packet(w, PLAYER_REMOVE, &body.into_bytes()).await?;
+            let mut destroy = Writer::new();
+            destroy.varint(1);
+            destroy.varint(p.entity_id);
+            write_packet(w, ENTITY_DESTROY, &destroy.into_bytes()).await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Adds players to the tab list with their name, game mode, and listed flag.
+async fn send_player_info<W: AsyncWrite + Unpin>(w: &mut W, players: &[&Player]) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.u8(INFO_ADD_GAMEMODE_LISTED);
+    body.varint(players.len() as i32);
+    for p in players {
+        body.uuid(&p.uuid);
+        body.string(&p.name);
+        body.varint(0); // no profile properties (skins)
+        body.varint(GAMEMODE_CREATIVE as i32);
+        body.bool(true); // listed
+    }
+    write_packet(w, PLAYER_INFO, &body.into_bytes()).await
+}
+
+async fn send_spawn<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(p.entity_id);
+    body.uuid(&p.uuid);
+    body.varint(ENTITY_TYPE_PLAYER);
+    body.f64(p.pose.x);
+    body.f64(p.pose.y);
+    body.f64(p.pose.z);
+    body.i8(angle(p.pose.pitch));
+    body.i8(angle(p.pose.yaw));
+    body.i8(angle(p.pose.yaw)); // head yaw
+    body.varint(0); // object data
+    for _ in 0..3 {
+        body.bytes(&0i16.to_be_bytes()); // no velocity
+    }
+    write_packet(w, SPAWN_ENTITY, &body.into_bytes()).await
+}
+
+/// Sets one slot of the player's own inventory (window 0). The client applies
+/// it straight away.
+async fn send_slot<W: AsyncWrite + Unpin>(w: &mut W, slot: i16, item: &[u8]) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(0); // player inventory
+    body.varint(0); // state ID; window clicks aren't checked yet
+    body.bytes(&slot.to_be_bytes());
+    body.bytes(item);
+    write_packet(w, SET_SLOT, &body.into_bytes()).await
+}
+
+/// Turns a player's head. Entity Teleport turns the body only.
+async fn send_head_rotation<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(p.entity_id);
+    body.i8(angle(p.pose.yaw));
+    write_packet(w, ENTITY_HEAD_ROTATION, &body.into_bytes()).await
+}
+
+/// Shows what a player holds and wears: main hand, off hand, and armor.
+async fn send_equipment<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    // Equipment IDs: 0 main hand, then the `worn` slots 1 to 5.
+    let mut items: Vec<(u8, &[u8])> = vec![(0, p.main_hand())];
+    for (i, item) in p.worn.iter().enumerate() {
+        items.push((i as u8 + 1, item));
+    }
+    let mut body = Writer::new();
+    body.varint(p.entity_id);
+    let last = items.len() - 1;
+    for (i, (id, item)) in items.iter().enumerate() {
+        // The top bit marks an entry that has another entry after it.
+        let more = if i < last { 0x80 } else { 0 };
+        body.u8(id | more);
+        body.bytes(item);
+    }
+    write_packet(w, ENTITY_EQUIPMENT, &body.into_bytes()).await
+}
+
+async fn send_teleport<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(p.entity_id);
+    body.f64(p.pose.x);
+    body.f64(p.pose.y);
+    body.f64(p.pose.z);
+    body.i8(angle(p.pose.yaw));
+    body.i8(angle(p.pose.pitch));
+    body.bool(p.pose.on_ground);
+    write_packet(w, ENTITY_TELEPORT, &body.into_bytes()).await
+}
+
+/// Converts degrees to the protocol's angle byte: 256 steps per turn.
+fn angle(degrees: f32) -> i8 {
+    let turns = degrees.rem_euclid(360.0) / 360.0;
+    ((turns * 256.0) as i32 & 0xFF) as u8 as i8
 }
 
 /// Packs a block position into the 64-bit form Minecraft uses.
@@ -195,13 +469,11 @@ fn pack_position(x: i32, y: i32, z: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use incantation::Reader;
+    use crate::roster::Pose;
 
     #[test]
     fn position_packs_like_minecraft() {
-        // x=1, y=2, z=3 => (1 << 38) | (3 << 12) | 2
         assert_eq!(pack_position(1, 2, 3), (1i64 << 38) | (3 << 12) | 2);
-        // Negative y stays in its 12 bits.
         assert_eq!(pack_position(0, -1, 0) & 0xFFF, 0xFFF);
     }
 
@@ -212,9 +484,39 @@ mod tests {
     }
 
     #[test]
-    fn reader_reads_keep_alive_id() {
+    fn angles_wrap_into_one_byte() {
+        assert_eq!(angle(0.0), 0);
+        assert_eq!(angle(90.0), 64);
+        assert_eq!(angle(180.0), -128);
+        assert_eq!(angle(-90.0), -64);
+        assert_eq!(angle(360.0), 0);
+    }
+
+    #[test]
+    fn movement_keeps_unchanged_fields() {
+        let current = Pose { x: 1.0, y: 2.0, z: 3.0, yaw: 10.0, pitch: 20.0, on_ground: false };
         let mut w = Writer::new();
-        w.i64(42);
-        assert_eq!(Reader::new(&w.into_bytes()).i64().unwrap(), 42);
+        w.f32(45.0);
+        w.f32(5.0);
+        w.bool(true);
+        let pose = read_movement(SB_LOOK, &w.into_bytes(), current).unwrap().unwrap();
+        assert_eq!((pose.x, pose.y, pose.z), (1.0, 2.0, 3.0));
+        assert_eq!((pose.yaw, pose.pitch, pose.on_ground), (45.0, 5.0, true));
+    }
+
+    #[test]
+    fn dropping_one_item_keeps_the_rest_of_the_stack() {
+        use crate::roster::after_drop;
+        let stack = [0x03, 0x01, 0x00, 0x00]; // count 3, item 1, no components
+        assert_eq!(after_drop(&stack, false), vec![0x02, 0x01, 0x00, 0x00]);
+        assert_eq!(after_drop(&stack, true), vec![0x00]);
+        assert_eq!(after_drop(&[0x01, 0x01, 0x00, 0x00], false), vec![0x00]);
+        assert_eq!(after_drop(&[0x00], false), vec![0x00]);
+    }
+
+    #[test]
+    fn non_movement_packets_are_ignored() {
+        let current = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: false };
+        assert!(read_movement(0x05, &[], current).unwrap().is_none());
     }
 }
