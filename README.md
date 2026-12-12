@@ -7,6 +7,7 @@ A Minecraft server written in Rust. One binary, one port.
 - `incantation/`: shared wire code (VarInt, framing, handshake).
 - `spellbook/`: version-specific login packets. Reads Login Start and writes Login Success, disconnects, and acknowledgements for every supported version.
 - `summoner/`: login decisions. Offline mode now, with online mode and skins planned. Username rules and UUIDs live here.
+- `sanctum/`: world management. A blank overworld for now.
 - `spellcraft/`: the server. Listens on 25565 and handles all clients.
 
 ## Run
