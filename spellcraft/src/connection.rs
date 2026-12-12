@@ -5,7 +5,7 @@ use incantation::{read_packet, write_packet, Packet, Reader, Writer};
 use serde_json::json;
 use std::io;
 use std::sync::Arc;
-use summoner::{protocol, Mode};
+use summoner::Mode;
 use tokio::io::BufReader;
 use tokio::net::{tcp::{OwnedReadHalf, OwnedWriteHalf}, TcpStream};
 
@@ -60,12 +60,10 @@ async fn status(conn: &mut Connection, client_protocol: i32, cfg: &Config) -> io
     conn.recv().await?;
 
     // Echo the client's protocol number so the server list marks it compatible.
-    // This only affects the server list. Joining still requires implementing
-    // that version's login, configuration, and play packets.
-    let (name, protocol) = match protocol::lookup(client_protocol) {
-        Some(p) => (p.name().to_string(), p.number()),
-        None => ("Spellcraft".to_string(), client_protocol),
-    };
+    // Clients from 735 on can log in. Joining still requires their configuration
+    // and play packets, which spellcraft doesn't send yet.
+    let name = "Spellcraft";
+    let protocol = client_protocol;
     let body = json!({
         "version": { "name": name, "protocol": protocol },
         "players": { "max": cfg.max_players, "online": 0 },

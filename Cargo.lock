@@ -294,6 +294,9 @@ dependencies = [
 [[package]]
 name = "spellbook"
 version = "0.1.0"
+dependencies = [
+ "incantation",
+]
 
 [[package]]
 name = "spellcraft"

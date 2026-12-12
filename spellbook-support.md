@@ -2,9 +2,9 @@
 
 Java Edition protocol numbers in descending order. The version names come from the `minecraft-data` package. Snapshots and pre-releases are left out.
 
-Spellcraft handles protocol 767 (1.21.1) natively. Spellbook translates login for 768 through 777. Protocols 776 and 777 are translated as well. Their login layout matches 775. Their login IDs were checked against the wiki and go-mcjava's v776 and v777 packages. Status requests work for any protocol number, since the server echoes it back.
+Spellcraft handles protocol 767 (1.21.1) natively. Spellbook translates login for every version from 735 (1.16) to 777 (26.3). Status requests work for any protocol number, since the server echoes it back.
 
-Joining needs the configuration and play states too. Those are not translated yet.
+Joining needs the configuration and play states too, which are not implemented yet. Clients before 1.20.2 (764) go straight to play after login, so they can log in but can't join a world yet.
 
 | Protocol | Minecraft version | Support |
 |---------:|-------------------|---------|
@@ -19,23 +19,23 @@ Joining needs the configuration and play states too. Those are not translated ye
 | 769 | 1.21.4 | Login (translated) |
 | 768 | 1.21.3 | Login (translated) |
 | 767 | 1.21.1 | Native (login) |
-| 766 | 1.20.6 | Status only |
-| 765 | 1.20.4 | Status only |
-| 764 | 1.20.2 | Status only |
-| 763 | 1.20.1 | Status only |
-| 762 | 1.19.4 | Status only |
-| 761 | 1.19.3 | Status only |
-| 760 | 1.19.2 | Status only |
-| 759 | 1.19 | Status only |
-| 758 | 1.18.2 | Status only |
-| 757 | 1.18.1 | Status only |
-| 756 | 1.17.1 | Status only |
-| 755 | 1.17 | Status only |
-| 754 | 1.16.5 | Status only |
-| 753 | 1.16.3 | Status only |
-| 751 | 1.16.2 | Status only |
-| 736 | 1.16.1 | Status only |
-| 735 | 1.16 | Status only |
+| 766 | 1.20.6 | Login (translated) |
+| 765 | 1.20.4 | Login (translated) |
+| 764 | 1.20.2 | Login (translated) |
+| 763 | 1.20.1 | Login (translated) |
+| 762 | 1.19.4 | Login (translated) |
+| 761 | 1.19.3 | Login (translated) |
+| 760 | 1.19.2 | Login (translated) |
+| 759 | 1.19 | Login (translated) |
+| 758 | 1.18.2 | Login (translated) |
+| 757 | 1.18.1 | Login (translated) |
+| 756 | 1.17.1 | Login (translated) |
+| 755 | 1.17 | Login (translated) |
+| 754 | 1.16.5 | Login (translated) |
+| 753 | 1.16.3 | Login (translated) |
+| 751 | 1.16.2 | Login (translated) |
+| 736 | 1.16.1 | Login (translated) |
+| 735 | 1.16 | Login (translated) |
 | 578 | 1.15.2 | Status only |
 | 575 | 1.15.1 | Status only |
 | 573 | 1.15 | Status only |
@@ -77,8 +77,8 @@ Some releases share a protocol number. `minecraft-data` lists only one name per 
 
 ## How routing works
 
-Client versions with the same login layout form a group, listed in `LAYOUTS` in `spellbook`. Every group is one jump from the native version (767), so a client in any version of a group is reached in a single hop. The log shows the group as a range, for example `767 -> 768-775`.
+Client versions are grouped into layouts in `LAYOUTS` in `spellbook`. A layout is the set of fields in Login Success (properties, strict error flag, session UUID) and whether the client sends Login Acknowledged. Each layout is one jump from the native version (767), so the log shows a group as a range, for example `767 -> 735-758`.
 
 ## Adding a version
 
-If the new version has the same login layout as a group, extend that group's range in `LAYOUTS` in `spellbook`. Otherwise add a new `Layout` with its own conversion function. Then update the row in this table.
+If the new version has the same login fields as a layout, extend that layout's range in `LAYOUTS` in `spellbook`. Otherwise add a new `Layout` with the fields it uses. Then update the row in this table.
