@@ -1,15 +1,16 @@
 //! Play state for protocol 767 (1.21.1): joins a player into a blank world.
 //!
 //! On join the server sends Login (Play), the spawn chunks, the player's
-//! position, the tab list, and every other player as an entity. Then it
-//! relays movement between players, sends Keep Alive every 15 seconds, and
-//! reads the client's replies. Chat and everything else are ignored.
+//! position, the tab list, every other player as an entity, and the player's
+//! inventory. Then it relays movement, equipment, and animations between
+//! players, sends Keep Alive every 15 seconds, and applies the client's
+//! inventory changes. Chat and everything else are ignored.
 
 use crate::chunk;
 use crate::config::Config;
 use crate::registries::registry_index;
-use crate::roster::{worn_index, Event, Player, Pose, Roster, Session, HOTBAR_SIZE};
-
+use crate::roster::{self, Event, Player, Pose, Roster, Session, SlotChange};
+use crate::slot;
 use incantation::{read_packet, write_packet, Packet, Reader, Writer};
 use sanctum::{ChunkPos, World};
 use std::io;
@@ -33,25 +34,27 @@ const CHUNK_BATCH_FINISHED: i32 = 0x0C;
 const SPAWN_ENTITY: i32 = 0x01;
 const ENTITY_TELEPORT: i32 = 0x70;
 const ENTITY_DESTROY: i32 = 0x42;
-const PLAYER_INFO: i32 = 0x3E;
-const PLAYER_REMOVE: i32 = 0x3D;
 const ENTITY_HEAD_ROTATION: i32 = 0x48;
 const ENTITY_ANIMATION: i32 = 0x03;
-const SET_SLOT: i32 = 0x15;
 const ENTITY_EQUIPMENT: i32 = 0x5B;
+const PLAYER_INFO: i32 = 0x3E;
+const PLAYER_REMOVE: i32 = 0x3D;
+const SET_SLOT: i32 = 0x15;
+const WINDOW_ITEMS: i32 = 0x13;
 
 // Serverbound IDs, protocol 767.
 const SB_TELEPORT_CONFIRM: i32 = 0x00;
+const SB_WINDOW_CLICK: i32 = 0x0E;
+const SB_BLOCK_DIG: i32 = 0x24;
+const SB_KEEP_ALIVE: i32 = 0x18;
 const SB_POSITION: i32 = 0x1A;
 const SB_POSITION_LOOK: i32 = 0x1B;
 const SB_LOOK: i32 = 0x1C;
 const SB_FLYING: i32 = 0x1D;
-const SB_KEEP_ALIVE: i32 = 0x18;
 const SB_HELD_ITEM_SLOT: i32 = 0x2F;
-const SB_ARM_ANIMATION: i32 = 0x36;
-const SB_BLOCK_DIG: i32 = 0x24;
-const SB_USE_ITEM: i32 = 0x39;
 const SB_CREATIVE_SLOT: i32 = 0x32;
+const SB_ARM_ANIMATION: i32 = 0x36;
+const SB_USE_ITEM: i32 = 0x39;
 
 /// Block dig statuses for dropping items and swapping hands (F key).
 const DIG_DROP_STACK: i32 = 3;
@@ -61,14 +64,6 @@ const DIG_SWAP_HANDS: i32 = 6;
 /// Entity animation IDs: swing main arm, swing off hand.
 const ANIMATION_SWING_MAIN: u8 = 0;
 const ANIMATION_SWING_OFF: u8 = 3;
-
-/// Off hand inventory slot.
-const OFF_HAND_SLOT: i16 = 45;
-
-/// Creative inventory slots 36 to 44 are the hotbar.
-const HOTBAR_FIRST_SLOT: i16 = 36;
-/// Largest raw Slot we'll relay to other players.
-const MAX_SLOT_BYTES: usize = 1024;
 
 /// Entity type ID for `minecraft:player` in 1.21.1.
 const ENTITY_TYPE_PLAYER: i32 = 128;
@@ -155,60 +150,10 @@ where
             }
             packet = rx.recv() => {
                 let Some(packet) = packet else { break };
-                match packet.id {
-                    SB_KEEP_ALIVE => last_reply = Instant::now(),
-                    SB_POSITION | SB_POSITION_LOOK | SB_LOOK | SB_FLYING => {
-                        if let Some(pose) = read_movement(packet.id, &packet.data, me.pose)? {
-                            me.pose = pose;
-                            roster.moved(me.entity_id, pose);
-                        }
-                    }
-                    SB_BLOCK_DIG => {
-                        let status = Reader::new(&packet.data).varint()?;
-                        match status {
-                            DIG_DROP_STACK => roster.drop_held(me.entity_id, true),
-                            DIG_DROP_ITEM => roster.drop_held(me.entity_id, false),
-                            DIG_SWAP_HANDS => {
-                                // The client waits for the server, so send the new hand contents.
-                                if let Some((held, main, off)) = roster.swap_hands(me.entity_id) {
-                                    send_slot(w, HOTBAR_FIRST_SLOT + held as i16, &main).await?;
-                                    send_slot(w, OFF_HAND_SLOT, &off).await?;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    SB_USE_ITEM => {
-                        // Hand 0 is the main hand; right-click on armor wears it.
-                        if Reader::new(&packet.data).varint()? == 0 {
-                            roster.wear_from_hand(me.entity_id);
-                        }
-                    }
-                    SB_ARM_ANIMATION => {
-                        let hand = Reader::new(&packet.data).varint()?;
-                        roster.swing(me.entity_id, hand == 1);
-                    }
-                    SB_HELD_ITEM_SLOT => {
-                        let slot = Reader::new(&packet.data).u16()? as usize;
-                        if slot < HOTBAR_SIZE {
-                            roster.set_held(me.entity_id, slot);
-                        }
-                    }
-                    SB_CREATIVE_SLOT => {
-                        let mut rd = Reader::new(&packet.data);
-                        let slot = rd.u16()? as i16;
-                        let item = &packet.data[rd.position()..];
-                        let index = slot - HOTBAR_FIRST_SLOT;
-                        if item.len() > MAX_SLOT_BYTES {
-                            // Too large to relay.
-                        } else if (0..HOTBAR_SIZE as i16).contains(&index) {
-                            roster.set_hotbar(me.entity_id, index as usize, item.to_vec());
-                        } else if let Some(worn) = worn_index(slot) {
-                            roster.set_worn(me.entity_id, worn, item.to_vec());
-                        }
-                    }
-                    SB_TELEPORT_CONFIRM => {}
-                    _ => {} // chat, settings, and other input: ignored for now
+                if packet.id == SB_KEEP_ALIVE {
+                    last_reply = Instant::now();
+                } else {
+                    on_packet(w, roster, &mut me, packet).await?;
                 }
             }
             event = session.events.recv() => match event {
@@ -218,6 +163,91 @@ where
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+    }
+    Ok(())
+}
+
+/// Handles one packet from the client. Packets this server doesn't use are ignored.
+async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut Player, packet: Packet) -> io::Result<()> {
+    let id = me.entity_id;
+    match packet.id {
+        SB_POSITION | SB_POSITION_LOOK | SB_LOOK | SB_FLYING => {
+            if let Some(pose) = read_movement(packet.id, &packet.data, me.pose)? {
+                me.pose = pose;
+                roster.moved(id, pose);
+            }
+        }
+        SB_HELD_ITEM_SLOT => {
+            let slot = Reader::new(&packet.data).u16()? as usize;
+            if slot < roster::HOTBAR_SIZE {
+                me.held = slot;
+                roster.set_held(id, slot);
+            }
+        }
+        SB_CREATIVE_SLOT => {
+            // Creative players set a slot directly. The client already shows it.
+            let mut rd = Reader::new(&packet.data);
+            let slot = rd.u16()? as i16;
+            if slot >= 0 {
+                let item = slot::read_slot(&mut rd)?;
+                roster.apply_client(id, vec![(slot as usize, item)], None, None);
+            }
+        }
+        SB_WINDOW_CLICK => {
+            // The client sends the slots its click changed, and the result on the cursor.
+            // Only the player's own inventory (window 0) is tracked.
+            let mut rd = Reader::new(&packet.data);
+            if rd.varint()? == 0 {
+                let state_id = rd.varint()?;
+                rd.skip(2 + 1)?; // clicked slot, mouse button
+                rd.varint()?; // mode
+                let count = rd.varint()?;
+                let mut changes: Vec<SlotChange> = Vec::new();
+                for _ in 0..count {
+                    let location = rd.u16()? as i16;
+                    let item = slot::read_slot(&mut rd)?;
+                    if location >= 0 {
+                        changes.push((location as usize, item));
+                    }
+                }
+                let cursor = slot::read_slot(&mut rd)?;
+                roster.apply_client(id, changes, Some(cursor), Some(state_id));
+            }
+        }
+        SB_BLOCK_DIG => {
+            // Drops and the F key change the inventory on the server, so the client is updated to match.
+            let mut rd = Reader::new(&packet.data);
+            let status = rd.varint()?;
+            let changes = match status {
+                DIG_DROP_STACK => roster.drop_held(id, true),
+                DIG_DROP_ITEM => roster.drop_held(id, false),
+                DIG_SWAP_HANDS => roster.swap_hands(id),
+                _ => Vec::new(),
+            };
+            sync_slots(w, roster, id, changes).await?;
+        }
+        SB_USE_ITEM => {
+            // Hand 0 is the main hand. Right-clicking armour wears it.
+            if Reader::new(&packet.data).varint()? == 0 {
+                let changes = roster.wear_from_hand(id);
+                sync_slots(w, roster, id, changes).await?;
+            }
+        }
+        SB_ARM_ANIMATION => {
+            let hand = Reader::new(&packet.data).varint()?;
+            roster.swing(id, hand == 1);
+        }
+        SB_TELEPORT_CONFIRM => {}
+        _ => {} // chat, settings, and other input: ignored for now
+    }
+    Ok(())
+}
+
+/// Sends the client the slots the server changed, so it matches.
+async fn sync_slots<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, entity_id: i32, changes: Vec<SlotChange>) -> io::Result<()> {
+    let state_id = roster.state_id(entity_id);
+    for (slot, item) in changes {
+        send_slot(w, slot as i16, &item, state_id).await?;
     }
     Ok(())
 }
@@ -246,7 +276,7 @@ fn read_movement(id: i32, data: &[u8], current: Pose) -> io::Result<Option<Pose>
     Ok(Some(pose))
 }
 
-/// Sends the world to a client that joins, including every other player.
+/// Sends everything a client needs before it can see the world.
 async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config, me: &Player, others: &[Player]) -> io::Result<()> {
     let overworld = registry_index("minecraft:dimension_type", OVERWORLD)
         .ok_or_else(|| io::Error::other("overworld missing from registry"))?;
@@ -327,6 +357,8 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, world: &World, cfg: &Config
     abilities.f32(0.1); // walking speed
     write_packet(w, PLAYER_ABILITIES, &abilities.into_bytes()).await?;
 
+    send_window_items(w, me).await?;
+
     // Tab list and entities: everyone who is here, including this player.
     let mut listed: Vec<&Player> = others.iter().collect();
     listed.push(me);
@@ -372,6 +404,29 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, me: &Player, event: Event) -> io
     }
 }
 
+/// Sends the player's whole inventory and cursor.
+async fn send_window_items<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(0); // player inventory
+    body.varint(p.state_id);
+    body.varint(p.inventory.len() as i32);
+    for item in &p.inventory {
+        body.bytes(item);
+    }
+    body.bytes(&p.cursor);
+    write_packet(w, WINDOW_ITEMS, &body.into_bytes()).await
+}
+
+/// Sets one slot of the player's own inventory (window 0).
+async fn send_slot<W: AsyncWrite + Unpin>(w: &mut W, slot: i16, item: &[u8], state_id: i32) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(0); // player inventory
+    body.varint(state_id);
+    body.bytes(&slot.to_be_bytes());
+    body.bytes(item);
+    write_packet(w, SET_SLOT, &body.into_bytes()).await
+}
+
 /// Adds players to the tab list with their name, game mode, and listed flag.
 async fn send_player_info<W: AsyncWrite + Unpin>(w: &mut W, players: &[&Player]) -> io::Result<()> {
     let mut body = Writer::new();
@@ -405,32 +460,18 @@ async fn send_spawn<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<
     write_packet(w, SPAWN_ENTITY, &body.into_bytes()).await
 }
 
-/// Sets one slot of the player's own inventory (window 0). The client applies
-/// it straight away.
-async fn send_slot<W: AsyncWrite + Unpin>(w: &mut W, slot: i16, item: &[u8]) -> io::Result<()> {
-    let mut body = Writer::new();
-    body.varint(0); // player inventory
-    body.varint(0); // state ID; window clicks aren't checked yet
-    body.bytes(&slot.to_be_bytes());
-    body.bytes(item);
-    write_packet(w, SET_SLOT, &body.into_bytes()).await
-}
-
-/// Turns a player's head. Entity Teleport turns the body only.
-async fn send_head_rotation<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
-    let mut body = Writer::new();
-    body.varint(p.entity_id);
-    body.i8(angle(p.pose.yaw));
-    write_packet(w, ENTITY_HEAD_ROTATION, &body.into_bytes()).await
-}
-
-/// Shows what a player holds and wears: main hand, off hand, and armor.
+/// Shows what a player holds and wears: main hand, off hand, and armour.
+/// Equipment IDs: 0 main hand, 1 off hand, 2 feet, 3 legs, 4 chest, 5 head.
 async fn send_equipment<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
-    // Equipment IDs: 0 main hand, then the `worn` slots 1 to 5.
-    let mut items: Vec<(u8, &[u8])> = vec![(0, p.main_hand())];
-    for (i, item) in p.worn.iter().enumerate() {
-        items.push((i as u8 + 1, item));
-    }
+    let inv = &p.inventory;
+    let items: [(u8, &[u8]); 6] = [
+        (0, p.main_hand()),
+        (1, p.off_hand()),
+        (2, &inv[roster::FEET_SLOT]),
+        (3, &inv[roster::LEGS_SLOT]),
+        (4, &inv[roster::CHEST_SLOT]),
+        (5, &inv[roster::HEAD_SLOT]),
+    ];
     let mut body = Writer::new();
     body.varint(p.entity_id);
     let last = items.len() - 1;
@@ -441,6 +482,14 @@ async fn send_equipment<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Res
         body.bytes(item);
     }
     write_packet(w, ENTITY_EQUIPMENT, &body.into_bytes()).await
+}
+
+/// Turns a player's head. Entity Teleport turns the body only.
+async fn send_head_rotation<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(p.entity_id);
+    body.i8(angle(p.pose.yaw));
+    write_packet(w, ENTITY_HEAD_ROTATION, &body.into_bytes()).await
 }
 
 async fn send_teleport<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
@@ -469,7 +518,6 @@ fn pack_position(x: i32, y: i32, z: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roster::Pose;
 
     #[test]
     fn position_packs_like_minecraft() {
@@ -502,16 +550,6 @@ mod tests {
         let pose = read_movement(SB_LOOK, &w.into_bytes(), current).unwrap().unwrap();
         assert_eq!((pose.x, pose.y, pose.z), (1.0, 2.0, 3.0));
         assert_eq!((pose.yaw, pose.pitch, pose.on_ground), (45.0, 5.0, true));
-    }
-
-    #[test]
-    fn dropping_one_item_keeps_the_rest_of_the_stack() {
-        use crate::roster::after_drop;
-        let stack = [0x03, 0x01, 0x00, 0x00]; // count 3, item 1, no components
-        assert_eq!(after_drop(&stack, false), vec![0x02, 0x01, 0x00, 0x00]);
-        assert_eq!(after_drop(&stack, true), vec![0x00]);
-        assert_eq!(after_drop(&[0x01, 0x01, 0x00, 0x00], false), vec![0x00]);
-        assert_eq!(after_drop(&[0x00], false), vec![0x00]);
     }
 
     #[test]

@@ -54,6 +54,21 @@ impl<'a> Reader<'a> {
         Ok(self.u8()? != 0)
     }
 
+    pub fn i32(&mut self) -> io::Result<i32> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Advances over `n` bytes without reading them.
+    pub fn skip(&mut self, n: usize) -> io::Result<()> {
+        self.take(n).map(|_| ())
+    }
+
+    /// Everything not read yet.
+    pub fn rest(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+
     pub fn f32(&mut self) -> io::Result<f32> {
         let b = self.take(4)?;
         Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))

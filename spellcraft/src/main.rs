@@ -6,6 +6,7 @@ mod armor;
 mod chunk;
 mod play;
 mod roster;
+mod slot;
 
 use config::Config;
 use std::io;
