@@ -1,7 +1,7 @@
 //! Per-connection state machine: Handshake -> Status | Login.
 
 use crate::config::Config;
-use spell_proto::net::{read_packet, write_packet, Packet, Reader, Writer};
+use incantation::net::{read_packet, write_packet, Packet, Reader, Writer};
 use crate::protocol::{self, Protocol};
 use serde_json::json;
 use std::io;

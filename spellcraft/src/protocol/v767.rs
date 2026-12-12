@@ -2,7 +2,7 @@
 //! Packet IDs and layouts should be checked against wiki.vg for this version.
 
 use super::{LoginStart, Protocol, Uuid};
-use spell_proto::net::{Reader, Writer};
+use incantation::net::{Reader, Writer};
 use std::io;
 
 pub struct V1_21;

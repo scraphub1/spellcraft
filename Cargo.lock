@@ -73,6 +73,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "incantation"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -285,13 +292,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spell-proto"
-version = "0.1.0"
-dependencies = [
- "tokio",
-]
-
-[[package]]
 name = "spellbook"
 version = "0.1.0"
 
@@ -299,9 +299,9 @@ version = "0.1.0"
 name = "spellcraft"
 version = "0.1.0"
 dependencies = [
+ "incantation",
  "md5",
  "serde_json",
- "spell-proto",
  "spellbook",
  "tokio",
 ]

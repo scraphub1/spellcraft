@@ -4,9 +4,9 @@ A Minecraft server written in Rust. One binary, one port.
 
 ## Crates
 
-- `crates/spell-proto`: wire code (VarInt, framing, handshake).
-- `crates/spellbook`: version translation. Maps client protocol numbers to native ones.
-- `crates/spellcraft`: the server. Listens on 25565 and handles all clients.
+- `incantation/`: shared wire code (VarInt, framing, handshake).
+- `spellbook/`: version translation. Maps client protocol numbers to native ones.
+- `spellcraft/`: the server. Listens on 25565 and handles all clients.
 
 ## Run
 
