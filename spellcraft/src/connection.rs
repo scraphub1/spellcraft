@@ -7,18 +7,24 @@ use serde_json::json;
 use std::io;
 use std::sync::Arc;
 use summoner::Mode;
+use incantation::{Link, Threshold};
 use tokio::io::BufReader;
 use tokio::net::{tcp::{OwnedReadHalf, OwnedWriteHalf}, TcpStream};
 
 struct Connection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: Link<BufReader<OwnedReadHalf>>,
+    writer: Link<OwnedWriteHalf>,
 }
 
 impl Connection {
     fn new(stream: TcpStream) -> Self {
         let (r, w) = stream.into_split();
-        Self { reader: BufReader::new(r), writer: w }
+        // Both halves share one compression threshold, so they switch together.
+        let threshold = Threshold::new();
+        Self {
+            reader: Link::new(BufReader::new(r), threshold.clone()),
+            writer: Link::new(w, threshold),
+        }
     }
 
     async fn recv(&mut self) -> io::Result<Packet> {

@@ -15,11 +15,10 @@ use crate::config::Config;
 use crate::registries::registry_index;
 use crate::roster::{self, Event, Player, Pose, Roster, Session, SlotChange};
 use crate::slot;
-use incantation::{read_packet, write_packet, Packet, Reader, Writer};
+use incantation::{read_packet, write_packet, Packet, PacketRead, PacketWrite, Reader, Writer};
 use sanctum::{BlockPos, ChunkPos};
 use std::io;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::interval;
 
@@ -48,9 +47,7 @@ const WINDOW_ITEMS: i32 = 0x13;
 const BLOCK_CHANGE: i32 = 0x09;
 const WORLD_EVENT: i32 = 0x28;
 const MULTI_BLOCK_CHANGE: i32 = 0x49;
-/// Background chunk streaming: a few chunks every tick, nearest first.
-const STREAM_EVERY: Duration = Duration::from_millis(50);
-const CHUNKS_PER_STREAM: usize = 4;
+// Background chunk streaming is set in `defaults/server.json`.
 
 /// The chunks a player has, and the ones still to send, nearest and in front first.
 struct ChunkStream {
@@ -107,7 +104,7 @@ fn chunk_of(me: &Player) -> ChunkPos {
 }
 
 /// Sends the next few queued chunks to a player, and rebuilds the queue when they move to a new chunk.
-async fn stream_chunks<W: AsyncWrite + Unpin>(
+async fn stream_chunks<W: PacketWrite>(
     w: &mut W,
     roster: &Roster,
     cfg: &Config,
@@ -125,7 +122,7 @@ async fn stream_chunks<W: AsyncWrite + Unpin>(
     stream.yaw = me.pose.yaw;
     let now = Instant::now();
     let mut batch = Vec::new();
-    while batch.len() < CHUNKS_PER_STREAM {
+    while batch.len() < cfg.stream_chunks_per_tick {
         let Some(pos) = stream.queue.pop_front() else { break };
         if stream.loaded.contains(&pos) {
             continue;
@@ -186,7 +183,7 @@ fn section_hash(states: &[u16]) -> u64 {
 /// Checks the sections near a player against what was last known. A changed section
 /// is sent in full, as block changes. With `send` false the state is only recorded,
 /// which is how the baseline is set when the player joins.
-async fn sync_sections<W: AsyncWrite + Unpin>(
+async fn sync_sections<W: PacketWrite>(
     w: &mut W,
     roster: &Roster,
     cfg: &Config,
@@ -348,8 +345,8 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// from the roster. `reader` is moved into a task that forwards packets.
 pub async fn run<R, W>(reader: R, w: &mut W, name: &str, uuid: [u8; 16], cfg: &Config, roster: &Roster) -> io::Result<()>
 where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin,
+    R: PacketRead + Send + 'static,
+    W: PacketWrite,
 {
     let spawn = roster.spawn();
     let start = Pose {
@@ -373,8 +370,8 @@ where
 
 async fn session_loop<R, W>(reader: R, w: &mut W, cfg: &Config, roster: &Roster, mut session: Session) -> io::Result<()>
 where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin,
+    R: PacketRead + Send + 'static,
+    W: PacketWrite,
 {
     let mut me = session.me.clone();
     send_join(w, roster, cfg, &me, &session.others).await?;
@@ -397,7 +394,7 @@ where
     // The client already has the join data, so the baseline is recorded now, not sent.
     let mut stream = ChunkStream::new(&me, cfg);
     sync_sections(w, roster, cfg, &me, &mut section_syncs, &stream.loaded, Instant::now(), false).await?;
-    let mut streaming = interval(STREAM_EVERY);
+    let mut streaming = interval(Duration::from_millis(cfg.stream_interval_ms));
     let mut resync = interval(SYNC_CHECK_EVERY);
     resync.tick().await;
     let mut ticker = interval(KEEP_ALIVE_EVERY);
@@ -444,7 +441,7 @@ where
 
 /// Handles one packet from the client. Packets this server doesn't use are ignored.
 /// A packet that fails to parse is reported with its ID, name, and bytes.
-async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut Player, packet: Packet) -> io::Result<()> {
+async fn on_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Player, packet: Packet) -> io::Result<()> {
     match handle_packet(w, roster, me, &packet).await {
         Ok(()) => Ok(()),
         Err(e) => Err(describe_packet_error(e, &packet)),
@@ -489,7 +486,7 @@ fn serverbound_name(id: i32) -> &'static str {
     }
 }
 
-async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut Player, packet: &Packet) -> io::Result<()> {
+async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Player, packet: &Packet) -> io::Result<()> {
     let id = me.entity_id;
     match packet.id {
         SB_POSITION | SB_POSITION_LOOK | SB_LOOK | SB_FLYING => {
@@ -745,7 +742,7 @@ async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &m
 
 /// Acknowledges a dig or place, so the client stops waiting on its prediction.
 /// Toggles a door open or closed, on both of its halves.
-async fn toggle_door<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: BlockPos, state: u16) -> io::Result<()> {
+async fn toggle_door<W: PacketWrite>(w: &mut W, roster: &Roster, pos: BlockPos, state: u16) -> io::Result<()> {
     let Some(open) = placement::bool_property(state, "open") else {
         return Ok(());
     };
@@ -767,7 +764,7 @@ async fn toggle_door<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: Blo
 }
 
 /// Breaks a two-block item (door or bed) at `pos`, and its other half.
-async fn remove_pair<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: BlockPos, state: u16) -> io::Result<()> {
+async fn remove_pair<W: PacketWrite>(w: &mut W, roster: &Roster, pos: BlockPos, state: u16) -> io::Result<()> {
     if roster.set_block(pos, sanctum::AIR) {
         send_block_change(w, pos, sanctum::AIR).await?;
     }
@@ -782,7 +779,7 @@ async fn remove_pair<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: Blo
 
 /// Breaks the block at `pos`, and tells everyone. A two-block item breaks its
 /// other half, and a door standing on the broken block falls with it.
-async fn break_block<W: AsyncWrite + Unpin>(
+async fn break_block<W: PacketWrite>(
     w: &mut W,
     roster: &Roster,
     pos: BlockPos,
@@ -822,7 +819,7 @@ fn held_item(roster: &Roster, entity_id: i32) -> Option<(String, i32)> {
     Some((name.trim_start_matches("minecraft:").to_string(), item))
 }
 
-async fn send_ack<W: AsyncWrite + Unpin>(w: &mut W, sequence: i32) -> io::Result<()> {
+async fn send_ack<W: PacketWrite>(w: &mut W, sequence: i32) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(sequence);
     write_packet(w, ACKNOWLEDGE_DIGGING, &body.into_bytes()).await
@@ -830,7 +827,7 @@ async fn send_ack<W: AsyncWrite + Unpin>(w: &mut W, sequence: i32) -> io::Result
 
 /// Shows a chat line to a client. The text is a root string tag, which is
 /// how Minecraft writes a plain text component.
-async fn send_system<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result<()> {
+async fn send_system<W: PacketWrite>(w: &mut W, text: &str) -> io::Result<()> {
     let end = text.len().min(u16::MAX as usize);
     let mut body = Writer::new();
     body.bytes(&[0x08]); // TAG_String, unnamed root
@@ -850,7 +847,7 @@ fn abilities_for(mode: u8) -> i8 {
     }
 }
 
-async fn send_abilities<W: AsyncWrite + Unpin>(w: &mut W, mode: u8) -> io::Result<()> {
+async fn send_abilities<W: PacketWrite>(w: &mut W, mode: u8) -> io::Result<()> {
     let mut body = Writer::new();
     body.i8(abilities_for(mode));
     body.f32(0.05); // flying speed
@@ -859,7 +856,7 @@ async fn send_abilities<W: AsyncWrite + Unpin>(w: &mut W, mode: u8) -> io::Resul
 }
 
 /// Tells a client its own game mode: the game event, then its abilities.
-async fn send_game_mode<W: AsyncWrite + Unpin>(w: &mut W, mode: u8) -> io::Result<()> {
+async fn send_game_mode<W: PacketWrite>(w: &mut W, mode: u8) -> io::Result<()> {
     let mut event = Writer::new();
     event.u8(EVENT_CHANGE_GAMEMODE);
     event.f32(mode as f32);
@@ -868,7 +865,7 @@ async fn send_game_mode<W: AsyncWrite + Unpin>(w: &mut W, mode: u8) -> io::Resul
 }
 
 /// Tells every client a player's game mode, for the tab list.
-async fn send_game_mode_info<W: AsyncWrite + Unpin>(w: &mut W, uuid: [u8; 16], mode: u8) -> io::Result<()> {
+async fn send_game_mode_info<W: PacketWrite>(w: &mut W, uuid: [u8; 16], mode: u8) -> io::Result<()> {
     let mut body = Writer::new();
     body.u8(INFO_UPDATE_GAMEMODE);
     body.varint(1);
@@ -878,7 +875,7 @@ async fn send_game_mode_info<W: AsyncWrite + Unpin>(w: &mut W, uuid: [u8; 16], m
 }
 
 /// Shows a line above the hotbar, at the bottom of the screen.
-async fn send_action_bar<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result<()> {
+async fn send_action_bar<W: PacketWrite>(w: &mut W, text: &str) -> io::Result<()> {
     let end = text.len().min(u16::MAX as usize);
     let mut body = Writer::new();
     body.bytes(&[0x08]); // TAG_String, unnamed root
@@ -889,7 +886,7 @@ async fn send_action_bar<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Re
 }
 
 /// Tells a client its operator level, so the client shows the menus that level allows.
-async fn send_op_level<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, level: u8) -> io::Result<()> {
+async fn send_op_level<W: PacketWrite>(w: &mut W, entity_id: i32, level: u8) -> io::Result<()> {
     let mut body = Writer::new();
     body.i32(entity_id);
     body.bytes(&[(STATUS_OP_LEVEL + level as i8) as u8]);
@@ -898,7 +895,7 @@ async fn send_op_level<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, level: 
 
 /// Tells a client a block now has this state.
 /// Shows a block's crack stage to the client: 0 to 9, or -1 to clear.
-async fn send_break_stage<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, pos: BlockPos, stage: i8) -> io::Result<()> {
+async fn send_break_stage<W: PacketWrite>(w: &mut W, entity_id: i32, pos: BlockPos, stage: i8) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(entity_id);
     body.block_pos(pos.x, pos.y, pos.z);
@@ -907,7 +904,7 @@ async fn send_break_stage<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, pos:
 }
 
 /// Sets this player's statistics to these totals: (block type ID, count) pairs for "mined".
-async fn send_statistics<W: AsyncWrite + Unpin>(w: &mut W, counts: &[(i32, i32)]) -> io::Result<()> {
+async fn send_statistics<W: PacketWrite>(w: &mut W, counts: &[(i32, i32)]) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(counts.len() as i32);
     for &(block, value) in counts {
@@ -919,7 +916,7 @@ async fn send_statistics<W: AsyncWrite + Unpin>(w: &mut W, counts: &[(i32, i32)]
 }
 
 /// Sends many block changes, one packet per chunk section.
-async fn send_block_changes<W: AsyncWrite + Unpin>(w: &mut W, changes: &[(BlockPos, u16)]) -> io::Result<()> {
+async fn send_block_changes<W: PacketWrite>(w: &mut W, changes: &[(BlockPos, u16)]) -> io::Result<()> {
     let mut sections: std::collections::BTreeMap<(i32, i32, i32), Vec<(BlockPos, u16)>> = std::collections::BTreeMap::new();
     for &(pos, state) in changes {
         let key = (pos.x.div_euclid(16), pos.y.div_euclid(16), pos.z.div_euclid(16));
@@ -943,7 +940,7 @@ async fn send_block_changes<W: AsyncWrite + Unpin>(w: &mut W, changes: &[(BlockP
 
 /// Plays an explosion's sound and particles. The blocks it breaks come separately as block changes,
 /// so the packet doesn't remove any blocks itself.
-async fn send_explosion<W: AsyncWrite + Unpin>(w: &mut W, center: BlockPos, power: f64) -> io::Result<()> {
+async fn send_explosion<W: PacketWrite>(w: &mut W, center: BlockPos, power: f64) -> io::Result<()> {
     let mut body = Writer::new();
     body.f64(center.x as f64 + 0.5);
     body.f64(center.y as f64 + 0.5);
@@ -963,7 +960,7 @@ async fn send_explosion<W: AsyncWrite + Unpin>(w: &mut W, center: BlockPos, powe
 }
 
 /// Plays a world event for this player, such as a block break's particles and sound.
-async fn send_world_event<W: AsyncWrite + Unpin>(w: &mut W, effect: i32, pos: BlockPos, data: i32) -> io::Result<()> {
+async fn send_world_event<W: PacketWrite>(w: &mut W, effect: i32, pos: BlockPos, data: i32) -> io::Result<()> {
     let mut body = Writer::new();
     body.i32(effect);
     body.block_pos(pos.x, pos.y, pos.z);
@@ -972,7 +969,7 @@ async fn send_world_event<W: AsyncWrite + Unpin>(w: &mut W, effect: i32, pos: Bl
     write_packet(w, WORLD_EVENT, &body.into_bytes()).await
 }
 
-async fn send_block_change<W: AsyncWrite + Unpin>(w: &mut W, pos: BlockPos, state: u16) -> io::Result<()> {
+async fn send_block_change<W: PacketWrite>(w: &mut W, pos: BlockPos, state: u16) -> io::Result<()> {
     let mut body = Writer::new();
     body.block_pos(pos.x, pos.y, pos.z);
     body.varint(state as i32);
@@ -1003,7 +1000,7 @@ fn offset(pos: BlockPos, face: i32) -> BlockPos {
 }
 
 /// Sends the client the slots the server changed, so it matches.
-async fn sync_slots<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, entity_id: i32, changes: Vec<SlotChange>) -> io::Result<()> {
+async fn sync_slots<W: PacketWrite>(w: &mut W, roster: &Roster, entity_id: i32, changes: Vec<SlotChange>) -> io::Result<()> {
     let state_id = roster.state_id(entity_id);
     for (slot, item) in changes {
         send_slot(w, slot as i16, &item, state_id).await?;
@@ -1036,7 +1033,7 @@ fn read_movement(id: i32, data: &[u8], current: Pose) -> io::Result<Option<Pose>
 }
 
 /// Sends everything a client needs before it can see the world.
-async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Config, me: &Player, others: &[Player]) -> io::Result<()> {
+async fn send_join<W: PacketWrite>(w: &mut W, roster: &Roster, cfg: &Config, me: &Player, others: &[Player]) -> io::Result<()> {
     let overworld = registry_index("minecraft:dimension_type", OVERWORLD)
         .ok_or_else(|| io::Error::other("overworld missing from registry"))?;
     let plains = registry_index("minecraft:worldgen/biome", PLAINS)
@@ -1141,7 +1138,7 @@ fn visible(viewer_mode: u8, target_mode: u8) -> bool {
 }
 
 /// Shows another player to a client: tab list, then the entity.
-async fn show_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn show_player<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     send_player_info(w, &[p]).await?;
     send_spawn(w, p).await?;
     send_equipment(w, p).await?;
@@ -1152,7 +1149,7 @@ async fn show_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result
 }
 
 /// Entity metadata with the entity flags (index 0, a byte). Shows sneaking and sprinting.
-async fn send_metadata<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, flags: u8) -> io::Result<()> {
+async fn send_metadata<W: PacketWrite>(w: &mut W, entity_id: i32, flags: u8) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(entity_id);
     body.u8(0); // index: entity flags
@@ -1163,7 +1160,7 @@ async fn send_metadata<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, flags: 
 }
 
 /// Removes another player from a client: the entity, then the tab list.
-async fn hide_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn hide_player<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     let mut destroy = Writer::new();
     destroy.varint(1);
     destroy.varint(p.entity_id);
@@ -1174,7 +1171,7 @@ async fn hide_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result
     write_packet(w, PLAYER_REMOVE, &body.into_bytes()).await
 }
 
-async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, event: Event) -> io::Result<()> {
+async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Event) -> io::Result<()> {
     let viewer = roster.gamemode_of(me.entity_id);
     match event {
         Event::Joined(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => {
@@ -1271,7 +1268,7 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, ev
 
 /// Sends the player's whole inventory and cursor.
 /// Opens the crafting window for a player, then sends its contents.
-async fn send_open_crafting<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
+async fn send_open_crafting<W: PacketWrite>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(WINDOW_CRAFTING);
     body.varint(WINDOW_TYPE_CRAFTING);
@@ -1281,7 +1278,7 @@ async fn send_open_crafting<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, e
 }
 
 /// Sends the crafting window's full contents.
-async fn send_crafting_window<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
+async fn send_crafting_window<W: PacketWrite>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
     let Some((slots, state_id, cursor)) = roster.crafting_window(entity_id) else {
         return Ok(());
     };
@@ -1296,7 +1293,7 @@ async fn send_crafting_window<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster,
     write_packet(w, WINDOW_ITEMS, &body.into_bytes()).await
 }
 
-async fn send_window_items<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn send_window_items<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(0); // player inventory
     body.varint(p.state_id);
@@ -1309,7 +1306,7 @@ async fn send_window_items<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::
 }
 
 /// Sets one slot of the player's own inventory (window 0).
-async fn send_slot<W: AsyncWrite + Unpin>(w: &mut W, slot: i16, item: &[u8], state_id: i32) -> io::Result<()> {
+async fn send_slot<W: PacketWrite>(w: &mut W, slot: i16, item: &[u8], state_id: i32) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(0); // player inventory
     body.varint(state_id);
@@ -1319,7 +1316,7 @@ async fn send_slot<W: AsyncWrite + Unpin>(w: &mut W, slot: i16, item: &[u8], sta
 }
 
 /// Adds players to the tab list with their name, game mode, and listed flag.
-async fn send_player_info<W: AsyncWrite + Unpin>(w: &mut W, players: &[&Player]) -> io::Result<()> {
+async fn send_player_info<W: PacketWrite>(w: &mut W, players: &[&Player]) -> io::Result<()> {
     let mut body = Writer::new();
     body.u8(INFO_ADD_GAMEMODE_LISTED);
     body.varint(players.len() as i32);
@@ -1333,7 +1330,7 @@ async fn send_player_info<W: AsyncWrite + Unpin>(w: &mut W, players: &[&Player])
     write_packet(w, PLAYER_INFO, &body.into_bytes()).await
 }
 
-async fn send_spawn<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn send_spawn<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(p.entity_id);
     body.uuid(&p.uuid);
@@ -1353,7 +1350,7 @@ async fn send_spawn<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<
 
 /// Shows what a player holds and wears: main hand, off hand, and armour.
 /// Equipment IDs: 0 main hand, 1 off hand, 2 feet, 3 legs, 4 chest, 5 head.
-async fn send_equipment<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn send_equipment<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     let inv = &p.inventory;
     let items: [(u8, &[u8]); 6] = [
         (0, p.main_hand()),
@@ -1376,14 +1373,14 @@ async fn send_equipment<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Res
 }
 
 /// Turns a player's head. Entity Teleport turns the body only.
-async fn send_head_rotation<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn send_head_rotation<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(p.entity_id);
     body.i8(angle(p.pose.yaw));
     write_packet(w, ENTITY_HEAD_ROTATION, &body.into_bytes()).await
 }
 
-async fn send_teleport<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+async fn send_teleport<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(p.entity_id);
     body.f64(p.pose.x);

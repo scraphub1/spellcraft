@@ -11,9 +11,8 @@
 //! payloads, pongs) are read and ignored.
 
 use crate::registries::REGISTRIES;
-use incantation::{read_packet, write_packet, Packet, Reader, Writer};
+use incantation::{read_packet, write_packet, Packet, PacketRead, PacketWrite, Reader, Writer};
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 // Clientbound IDs, protocol 767.
 const DISCONNECT: i32 = 0x02;
@@ -37,8 +36,8 @@ const MAX_IGNORED_PACKETS: usize = 64;
 /// doesn't have the core pack.
 pub async fn run<R, W>(r: &mut R, w: &mut W) -> io::Result<bool>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: PacketRead,
+    W: PacketWrite,
 {
     // 1. Offer the core pack.
     let mut offer = Writer::new();
@@ -82,7 +81,7 @@ where
 /// Reads packets until one with `id` arrives, skipping others. Returns its payload.
 async fn wait_for<R>(r: &mut R, id: i32) -> io::Result<Vec<u8>>
 where
-    R: AsyncRead + Unpin,
+    R: PacketRead,
 {
     for _ in 0..MAX_IGNORED_PACKETS {
         let packet: Packet = read_packet(r).await?;
@@ -113,7 +112,7 @@ fn known_core(data: &[u8]) -> io::Result<bool> {
 /// component, sent here as a root string tag with no name.
 async fn send_disconnect<W>(w: &mut W, text: &str) -> io::Result<()>
 where
-    W: AsyncWrite + Unpin,
+    W: PacketWrite,
 {
     let mut body = Writer::new();
     body.bytes(&[0x08]); // TAG_String

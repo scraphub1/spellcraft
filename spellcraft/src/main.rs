@@ -25,7 +25,8 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let cfg = Arc::new(Config::default());
+    let cfg = Arc::new(Config::load());
+    spellbook::set_compression_threshold(cfg.compression_threshold);
     let debug = std::env::args().any(|a| a == "--debugutils");
     let mut roster = roster::Roster::new(&cfg.ops);
     roster.set_debug_utils(debug);

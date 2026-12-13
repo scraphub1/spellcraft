@@ -6,7 +6,7 @@
 //! here.
 
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite};
+use incantation::{PacketRead, PacketWrite};
 
 pub type Uuid = [u8; 16];
 
@@ -31,8 +31,8 @@ fn log(msg: &str) {
 /// login was refused or the client left. Errors are I/O or malformed packets.
 pub async fn login<R, W>(r: &mut R, w: &mut W, client_protocol: i32, mode: Mode) -> io::Result<Option<Player>>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: PacketRead,
+    W: PacketWrite,
 {
     if mode == Mode::Online {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "online mode is not implemented yet"));

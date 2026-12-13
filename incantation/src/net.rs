@@ -2,7 +2,8 @@
 //! Packet framing is version-independent; only packet IDs and payloads differ.
 
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use crate::link::{PacketRead, PacketWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 pub const MAX_PACKET_LEN: i32 = 2 * 1024 * 1024;
 
@@ -219,29 +220,85 @@ pub static BYTES_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static BYTES_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PACKETS_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Packet> {
+/// Deflates a packet body as zlib, which is the format Minecraft uses.
+fn deflate(body: &[u8]) -> io::Result<Vec<u8>> {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(body)?;
+    enc.finish()
+}
+
+/// Inflates a zlib packet body, which must come out to `expected` bytes.
+fn inflate(body: &[u8], expected: i32) -> io::Result<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    if expected <= 0 || expected > MAX_PACKET_LEN {
+        return Err(invalid("bad uncompressed length"));
+    }
+    let mut out = Vec::with_capacity(expected as usize);
+    ZlibDecoder::new(body).take(expected as u64 + 1).read_to_end(&mut out)?;
+    if out.len() != expected as usize {
+        return Err(invalid("compressed packet has the wrong length"));
+    }
+    Ok(out)
+}
+
+pub async fn read_packet<R: PacketRead>(r: &mut R) -> io::Result<Packet> {
     let len = read_varint_stream(r).await?;
     if len <= 0 || len > MAX_PACKET_LEN {
         return Err(invalid("bad packet length"));
     }
     BYTES_IN.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-    let mut body = vec![0u8; len as usize];
-    r.read_exact(&mut body).await?;
+    let mut frame = vec![0u8; len as usize];
+    r.read_exact(&mut frame).await?;
+    let body = match r.compression() {
+        None => frame,
+        Some(_) => {
+            // Compressed framing: a data length (0 means not compressed), then the body.
+            let mut rd = Reader::new(&frame);
+            let data_len = rd.varint()?;
+            let rest = &frame[rd.position()..];
+            if data_len == 0 {
+                rest.to_vec()
+            } else {
+                inflate(rest, data_len)?
+            }
+        }
+    };
     let mut rd = Reader::new(&body);
     let id = rd.varint()?;
     let data = body[rd.position()..].to_vec();
     Ok(Packet { id, data })
 }
 
-pub async fn write_packet<W: AsyncWrite + Unpin>(w: &mut W, id: i32, data: &[u8]) -> io::Result<()> {
+pub async fn write_packet<W: PacketWrite>(w: &mut W, id: i32, data: &[u8]) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(id);
     body.bytes(data);
     let body = body.into_bytes();
 
     let mut framed = Writer::new();
-    framed.varint(body.len() as i32);
-    framed.bytes(&body);
+    match w.compression() {
+        None => {
+            framed.varint(body.len() as i32);
+            framed.bytes(&body);
+        }
+        Some(threshold) => {
+            // Compressed framing: the data length is the uncompressed size, or 0 if not deflated.
+            let mut inner = Writer::new();
+            if body.len() as i32 >= threshold {
+                inner.varint(body.len() as i32);
+                inner.bytes(&deflate(&body)?);
+            } else {
+                inner.varint(0);
+                inner.bytes(&body);
+            }
+            let inner = inner.into_bytes();
+            framed.varint(inner.len() as i32);
+            framed.bytes(&inner);
+        }
+    }
     let framed = framed.into_bytes();
     BYTES_OUT.fetch_add(framed.len() as u64, std::sync::atomic::Ordering::Relaxed);
     PACKETS_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -271,3 +328,29 @@ mod tests {
         assert_eq!(Reader::new(&bytes).string(16).unwrap(), "Steve");
     }
 }
+
+#[cfg(test)]
+mod compression_tests {
+    use super::*;
+    use crate::link::{Link, Threshold};
+
+    #[tokio::test]
+    async fn compressed_packets_round_trip() {
+        let threshold = Threshold::new();
+        let mut w = Link::new(Vec::new(), threshold.clone());
+        threshold.enable(8);
+        let small = vec![1u8, 2, 3];
+        let big = vec![7u8; 1000];
+        write_packet(&mut w, 0x10, &small).await.unwrap();
+        write_packet(&mut w, 0x11, &big).await.unwrap();
+        // The 1000 identical bytes deflate to a few bytes on the wire.
+        assert!(w.inner.len() < 100, "wire length {}", w.inner.len());
+
+        let mut r = Link::new(&w.inner[..], threshold);
+        let a = read_packet(&mut r).await.unwrap();
+        assert_eq!((a.id, a.data), (0x10, small));
+        let b = read_packet(&mut r).await.unwrap();
+        assert_eq!((b.id, b.data), (0x11, big));
+    }
+}
+

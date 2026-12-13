@@ -10,13 +10,21 @@
 //! configuration state after login. Clients before that move straight to
 //! play, which spellcraft doesn't implement yet.
 
-use incantation::{read_packet, write_packet, Reader, Writer};
+use incantation::{read_packet, write_packet, PacketRead, PacketWrite, Reader, Writer};
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 const LOGIN_DISCONNECT: i32 = 0x00;
 const LOGIN_START: i32 = 0x00;
 const LOGIN_SUCCESS: i32 = 0x02;
+/// Login (clientbound) Set Compression. Same ID in every supported version.
+const SET_COMPRESSION: i32 = 0x03;
+/// The compression threshold, set once from the settings before the server starts.
+static COMPRESSION_THRESHOLD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(256);
+
+/// Sets the packet size at which compression starts. Zero or less turns it off.
+pub fn set_compression_threshold(threshold: i32) {
+    COMPRESSION_THRESHOLD.store(threshold, std::sync::atomic::Ordering::Relaxed);
+}
 const LOGIN_ACK: i32 = 0x03;
 
 /// Protocol number spellcraft implements natively (Minecraft 1.21.1).
@@ -217,7 +225,7 @@ fn random_v4() -> [u8; 16] {
 /// `None` if the packet isn't Login Start.
 pub async fn read_login_start<R>(r: &mut R) -> io::Result<Option<String>>
 where
-    R: AsyncRead + Unpin,
+    R: PacketRead,
 {
     let packet = read_packet(r).await?;
     if packet.id != LOGIN_START {
@@ -230,11 +238,19 @@ where
 /// nothing, if the client version isn't supported.
 pub async fn send_login_success<W>(w: &mut W, client_protocol: i32, uuid: &[u8; 16], name: &str) -> io::Result<bool>
 where
-    W: AsyncWrite + Unpin,
+    W: PacketWrite,
 {
     let Some(payload) = translate_login(client_protocol, uuid, name) else {
         return Ok(false);
     };
+    let threshold_value = COMPRESSION_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if threshold_value > 0 {
+        // Set Compression goes out uncompressed; everything after it is compressed.
+        let mut threshold = Writer::new();
+        threshold.varint(threshold_value);
+        write_packet(w, SET_COMPRESSION, &threshold.into_bytes()).await?;
+        w.enable_compression(threshold_value);
+    }
     write_packet(w, LOGIN_SUCCESS, &payload).await?;
     Ok(true)
 }
@@ -245,7 +261,7 @@ where
 /// without reading.
 pub async fn read_login_ack<R>(r: &mut R, client_protocol: i32) -> io::Result<bool>
 where
-    R: AsyncRead + Unpin,
+    R: PacketRead,
 {
     if expects_login_ack(client_protocol) != Some(true) {
         return Ok(true);
@@ -257,7 +273,7 @@ where
 /// Sends a Login Disconnect with a plain-text reason.
 pub async fn send_disconnect<W>(w: &mut W, text: &str) -> io::Result<()>
 where
-    W: AsyncWrite + Unpin,
+    W: PacketWrite,
 {
     let mut body = Writer::new();
     body.string(&serde_json::json!({ "text": text }).to_string());

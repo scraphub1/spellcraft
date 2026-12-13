@@ -1,7 +1,9 @@
 //! Wire code shared by spellcraft and spellbook: VarInt, strings, packet
 //! framing, and the handshake packet.
 
+pub mod link;
 pub mod net;
+pub use link::{Link, PacketRead, PacketWrite, Threshold};
 pub use net::{BYTES_IN, BYTES_OUT, PACKETS_OUT};
 
 
