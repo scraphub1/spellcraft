@@ -277,6 +277,15 @@ mod tests {
     }
 
     #[test]
+    fn potion_contents_as_the_client_sends_them() {
+        // Bytes from a real client's set_creative_slot: a potion (998) with a
+        // potion id (19) and no custom color, custom name, or effects. The
+        // packet ends after the effect count, with no custom-name marker.
+        let data = [0x01, 0xE6, 0x07, 0x01, 0x00, 0x1F, 0x01, 0x13, 0x00, 0x00];
+        assert_eq!(slot_len(&data).unwrap(), data.len());
+    }
+
+    #[test]
     fn read_slot_returns_the_stack_and_advances() {
         let data = [0x01, 0x05, 0x00, 0x00, 0x00];
         let mut rd = Reader::new(&data);

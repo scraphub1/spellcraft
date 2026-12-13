@@ -448,13 +448,6 @@
             "type": "ItemPotionEffect"
            }
           ]
-         },
-         {
-          "name": "customName",
-          "type": [
-           "option",
-           "string"
-          ]
          }
         ]
        ],

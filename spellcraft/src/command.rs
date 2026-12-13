@@ -4,7 +4,8 @@
 //! Levels are kept by player name on the roster; see `Roster::level`.
 
 use crate::blocks;
-use crate::roster::Roster;
+use crate::roster::{GiveAmount, GivePace, Roster};
+use std::time::Duration;
 use sanctum::BlockPos;
 use incantation::Writer;
 
@@ -16,6 +17,7 @@ const NODE_EXECUTABLE: u8 = 0x04;
 const NODE_SUGGESTIONS: u8 = 0x10;
 
 /// Brigadier parser IDs used here.
+const PARSER_FLOAT: i32 = 1;
 const PARSER_INTEGER: i32 = 3;
 const PARSER_STRING: i32 = 5;
 const PARSER_BLOCK_STATE: i32 = 12;
@@ -45,6 +47,34 @@ pub fn parse_mode(text: &str) -> Option<u8> {
         .map(|n| n as u8)
 }
 
+/// Range for `/debug tps goal`, in ticks per second.
+const MIN_TICK_GOAL: f64 = 0.0;
+
+/// Largest count `/debug item giveall` gives of one item, and the count "overstack" means.
+const MAX_GIVE: i32 = 6400;
+const OVERSTACK: i32 = 65;
+
+/// Parses the pace of `/debug item giveall`: `wait` for once per tick, or steps per second.
+fn parse_pace(text: &str) -> Option<GivePace> {
+    if text == "wait" {
+        return Some(GivePace::Tick);
+    }
+    let rate = text.parse::<f64>().ok()?;
+    (rate.is_finite() && rate > 0.0)
+        .then(|| GivePace::Every(Duration::from_secs_f64(1.0 / rate)))
+}
+
+/// Parses the amount of `/debug item giveall`: a number, `stack`, or `overstack`.
+fn parse_give_amount(text: &str) -> Option<GiveAmount> {
+    match text {
+        "stack" => Some(GiveAmount::Stack),
+        "overstack" => Some(GiveAmount::Count(OVERSTACK)),
+        _ => text.parse::<i32>().ok().filter(|n| (1..=MAX_GIVE).contains(n)).map(GiveAmount::Count),
+    }
+}
+
+/// The declare_commands payload
+
 /// Highest operator level.
 pub const MAX_LEVEL: u8 = 4;
 
@@ -59,9 +89,9 @@ const COMMANDS: &[Command] = &[
     Command { name: "help", level: 0, usage: "/help", summary: "List the commands you can use" },
     Command { name: "list", level: 0, usage: "/list", summary: "List online players" },
     Command { name: "say", level: 1, usage: "/say <message>", summary: "Send a message to everyone" },
-    Command { name: "op", level: 4, usage: "/op <player> <0-4>", summary: "Set a player's operator level" },
+    Command { name: "op", level: 4, usage: "/op <player> [0-4]", summary: "Set a player's operator level (default 4)" },
     Command { name: "deop", level: 4, usage: "/deop <player>", summary: "Remove a player's operator level" },
-    Command { name: "debug", level: 4, usage: "/debug", summary: "Debug utilities (server started with --debugutils)" },
+    Command { name: "debug", level: 4, usage: "/debug tick [display | goal <x|0|20|unlimited> | fixed] | /debug item giveall <wait|rate> <number|stack|overstack> | /debug block placeonentity", summary: "Debug utilities (server started with --debugutils)" },
     Command { name: "gamemode", level: 2, usage: "/gamemode <survival|creative|adventure|spectator> [player]", summary: "Change a game mode" },
     Command { name: "setblock", level: 2, usage: "/setblock <x> <y> <z> <block>", summary: "Place a block; ~ counts from you" },
 ];
@@ -85,6 +115,8 @@ enum Parser {
     Greedy,
     /// A block name, completed by the client from its own block list.
     BlockState,
+    /// A decimal number with bounds.
+    Float { min: f32, max: f32 },
     /// Three coordinates, with ~ offsets and completion by the client.
     BlockPos,
     /// A game mode name, completed by the client.
@@ -106,7 +138,33 @@ fn tree(level: u8, debug: bool) -> (Vec<Node>, usize) {
             && (name != "debug" || debug)
     };
     if allowed("debug") {
-        root_children.push(add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("debug")));
+        let display = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("display"));
+        let goal_x = add(
+            &mut nodes,
+            NODE_ARGUMENT | NODE_EXECUTABLE,
+            vec![],
+            Kind::Argument { name: "ticks", parser: Parser::Float { min: MIN_TICK_GOAL as f32, max: f32::MAX }, suggest: false },
+        );
+        let unlimited = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("unlimited"));
+        let zero = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("0"));
+        let twenty = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("20"));
+        let goal = add(&mut nodes, NODE_LITERAL, vec![goal_x, unlimited, zero, twenty], Kind::Literal("goal"));
+        let fixed = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("fixed"));
+        let tick = add(&mut nodes, NODE_LITERAL, vec![display, goal, fixed], Kind::Literal("tick"));
+        let wait_amounts = give_amount_nodes(&mut nodes);
+        let pace_wait = add(&mut nodes, NODE_LITERAL, wait_amounts, Kind::Literal("wait"));
+        let rate_amounts = give_amount_nodes(&mut nodes);
+        let pace_rate = add(
+            &mut nodes,
+            NODE_ARGUMENT,
+            rate_amounts,
+            Kind::Argument { name: "per_second", parser: Parser::Float { min: 1.0, max: f32::MAX }, suggest: false },
+        );
+        let giveall = add(&mut nodes, NODE_LITERAL, vec![pace_wait, pace_rate], Kind::Literal("giveall"));
+        let item = add(&mut nodes, NODE_LITERAL, vec![giveall], Kind::Literal("item"));
+        let placeonentity = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("placeonentity"));
+        let block = add(&mut nodes, NODE_LITERAL, vec![placeonentity], Kind::Literal("block"));
+        root_children.push(add(&mut nodes, NODE_LITERAL, vec![tick, item, block], Kind::Literal("debug")));
     }
 
     if allowed("help") {
@@ -133,7 +191,7 @@ fn tree(level: u8, debug: bool) -> (Vec<Node>, usize) {
         );
         let player = add(
             &mut nodes,
-            NODE_ARGUMENT | NODE_SUGGESTIONS,
+            NODE_ARGUMENT | NODE_SUGGESTIONS | NODE_EXECUTABLE,
             vec![lvl],
             Kind::Argument { name: "player", parser: Parser::Word, suggest: true },
         );
@@ -148,9 +206,9 @@ fn tree(level: u8, debug: bool) -> (Vec<Node>, usize) {
         );
         let pos = add(
             &mut nodes,
-            NODE_ARGUMENT,
+            NODE_ARGUMENT | NODE_SUGGESTIONS,
             vec![block],
-            Kind::Argument { name: "pos", parser: Parser::BlockPos, suggest: false },
+            Kind::Argument { name: "pos", parser: Parser::BlockPos, suggest: true },
         );
         root_children.push(add(&mut nodes, NODE_LITERAL, vec![pos], Kind::Literal("setblock")));
     }
@@ -183,6 +241,20 @@ fn tree(level: u8, debug: bool) -> (Vec<Node>, usize) {
     (nodes, root)
 }
 
+/// The amount argument of `/debug item giveall`: a number, `stack`, or `overstack`.
+/// Each call makes new nodes, since a node has one parent.
+fn give_amount_nodes(nodes: &mut Vec<Node>) -> Vec<usize> {
+    let number = add(
+        nodes,
+        NODE_ARGUMENT | NODE_EXECUTABLE,
+        vec![],
+        Kind::Argument { name: "amount", parser: Parser::Integer { min: 1, max: MAX_GIVE }, suggest: false },
+    );
+    let stack = add(nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("stack"));
+    let overstack = add(nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("overstack"));
+    vec![number, stack, overstack]
+}
+
 /// The declare_commands payload: the command tree for a sender at `level`.
 pub fn declare(level: u8, debug: bool) -> Vec<u8> {
     let (nodes, root) = tree(level, debug);
@@ -200,6 +272,12 @@ pub fn declare(level: u8, debug: bool) -> Vec<u8> {
             Kind::Argument { name, parser, suggest } => {
                 w.string(name);
                 match parser {
+                    Parser::Float { min, max } => {
+                        w.varint(PARSER_FLOAT);
+                        w.u8(0x03); // both bounds present
+                        w.f32(*min);
+                        w.f32(*max);
+                    }
                     Parser::Integer { min, max } => {
                         w.varint(PARSER_INTEGER);
                         w.u8(0x03); // both bounds present
@@ -237,26 +315,48 @@ pub struct Completions {
     pub matches: Vec<String>,
 }
 
-/// Completes player names for `op` and `deop`, for a sender at `level`.
-/// Other text gets no completions, since command names are in the tree.
-pub fn completions(roster: &Roster, level: u8, text: &str) -> Completions {
+/// Completions for the text typed after the slash, for a sender at `level`.
+/// Player names complete for `op`, `deop`, and `gamemode <mode>`. Coordinates
+/// complete for `setblock`: `~` and the sender's own block coordinate.
+pub fn completions_for(roster: &Roster, sender: &str, level: u8, text: &str) -> Completions {
     let text = text.strip_prefix('/').unwrap_or(text);
     let none = Completions { start: text.len(), length: 0, matches: Vec::new() };
     let parts: Vec<&str> = text.split(' ').collect();
-    if parts.len() != 2 || !matches!(parts[0], "op" | "deop") {
-        return none;
+    let token = parts.last().copied().unwrap_or("");
+    let finish = |options: Vec<String>| {
+        let prefix = token.to_lowercase();
+        let matches = options.into_iter().filter(|o| o.to_lowercase().starts_with(&prefix)).collect();
+        Completions { start: text.len() - token.len(), length: token.len(), matches }
+    };
+    let needed = |name: &str| COMMANDS.iter().find(|c| c.name == name).map_or(u8::MAX, |c| c.level);
+
+    match parts[0] {
+        "op" | "deop" if parts.len() == 2 => {
+            if level < needed(parts[0]) {
+                return none;
+            }
+            finish(roster.player_names())
+        }
+        "gamemode" if parts.len() == 3 => {
+            if level < needed("gamemode") {
+                return none;
+            }
+            finish(roster.player_names())
+        }
+        "setblock" if (2..=4).contains(&parts.len()) => {
+            if level < needed("setblock") {
+                return none;
+            }
+            let axis = parts.len() - 2;
+            let mut options = vec!["~".to_string()];
+            if let Some(pos) = roster.player_block_pos(sender) {
+                let value = [pos.x, pos.y, pos.z][axis];
+                options.push(value.to_string());
+            }
+            finish(options)
+        }
+        _ => none,
     }
-    let needed = COMMANDS.iter().find(|c| c.name == parts[0]).map_or(u8::MAX, |c| c.level);
-    if level < needed {
-        return none;
-    }
-    let prefix = parts[1].to_lowercase();
-    let matches = roster
-        .player_names()
-        .into_iter()
-        .filter(|n| n.to_lowercase().starts_with(&prefix))
-        .collect();
-    Completions { start: text.len() - parts[1].len(), length: parts[1].len(), matches }
 }
 
 /// One coordinate of `/setblock`: absolute, or `~` with an optional offset from `base`.
@@ -326,7 +426,11 @@ pub fn run(roster: &Roster, sender: &str, level: u8, line: &str) -> Vec<String> 
         "op" => {
             let mut parts = args.split_whitespace();
             let target = parts.next();
-            let new_level = parts.next().and_then(|l| l.parse::<u8>().ok());
+            // Without a level, operators are made level 4.
+            let new_level = match parts.next() {
+                None => Some(MAX_LEVEL),
+                Some(l) => l.parse::<u8>().ok(),
+            };
             match (target, new_level) {
                 (Some(who), Some(l)) if l <= MAX_LEVEL => match roster.online_name(who) {
                     Some(name) => {
@@ -339,10 +443,66 @@ pub fn run(roster: &Roster, sender: &str, level: u8, line: &str) -> Vec<String> 
             }
         }
         "debug" => {
-            if roster.debug_utils() {
-                vec!["No debug utilities are installed yet.".to_string()]
-            } else {
-                vec![format!("Unknown command: {name}. Type /help for a list.")]
+            if !roster.debug_utils() {
+                return vec![format!("Unknown command: {name}. Type /help for a list.")];
+            }
+            let words: Vec<&str> = args.split_whitespace().collect();
+            match words.as_slice() {
+                ["tick", "display"] => match sender {
+                    CONSOLE => vec!["Only players can see the tick display.".to_string()],
+                    _ => match roster.entity_id_of(sender) {
+                        Some(id) => {
+                            let on = roster.toggle_tps(id);
+                            vec![format!("Tick display {}.", if on { "on" } else { "off" })]
+                        }
+                        None => vec![cmd.usage.to_string()],
+                    },
+                },
+                ["block", "placeonentity"] => {
+                    let allowed = roster.toggle_placing_on_players();
+                    vec![if allowed {
+                        "Blocks can now be placed where players stand.".to_string()
+                    } else {
+                        "Blocks can't be placed where players stand.".to_string()
+                    }]
+                }
+                ["tick", "goal", "0"] => {
+                    roster.set_tick_goal(0.0);
+                    vec!["Ticks paused.".to_string()]
+                }
+                ["tick", "goal", "20"] => {
+                    roster.set_tick_goal(20.0);
+                    vec!["Tick goal set to 20 per second.".to_string()]
+                }
+                ["item", "giveall", pace, amount] => match (sender, parse_pace(pace), parse_give_amount(amount)) {
+                    (CONSOLE, _, _) => vec!["Only players can run giveall.".to_string()],
+                    (_, Some(pace), Some(amount)) => match roster.entity_id_of(sender) {
+                        Some(id) => match roster.start_give_all(id, pace, amount) {
+                            Ok(()) => Vec::new(),
+                            Err(msg) => vec![msg],
+                        },
+                        None => vec![cmd.usage.to_string()],
+                    },
+                    _ => vec![cmd.usage.to_string()],
+                },
+                ["tick", "goal", "unlimited"] => {
+                    roster.set_tick_goal(f64::INFINITY);
+                    vec!["Tick goal unlimited.".to_string()]
+                }
+                ["tick", "goal", x] => match x.parse::<f64>() {
+                    Ok(goal) if goal.is_finite() && goal >= MIN_TICK_GOAL => {
+                        roster.set_tick_goal(goal);
+                        vec![format!("Tick goal set to {goal} per second.")]
+                    }
+                    _ => vec![format!("Tick goal must be a number of {MIN_TICK_GOAL} or more, or unlimited.")],
+                },
+                ["tick", "fixed"] => {
+                    let on = roster.toggle_fixed_ticks();
+                    let (goal, _) = roster.tick_settings();
+                    let goal = if goal.is_infinite() { "unlimited".to_string() } else { format!("{goal} per second") };
+                    vec![format!("Fixed ticks {} at {goal}.", if on { "on" } else { "off" })]
+                }
+                _ => vec![cmd.usage.to_string()],
             }
         }
         "gamemode" => {
@@ -469,14 +629,32 @@ mod tests {
     }
 
     #[test]
+    fn gamemode_completes_player_names_after_the_mode() {
+        let r = roster();
+        r.join("Steve", [2; 16], crate::roster::Pose { x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: true });
+        let c = completions_for(&r, "", 2, "gamemode creative St");
+        assert_eq!(c.matches, vec!["Steve".to_string()]);
+        assert_eq!(c.length, 2);
+        assert!(completions_for(&r, "", 2, "gamemode creative").matches.is_empty());
+    }
+
+    #[test]
+    fn setblock_suggests_tilde_for_each_coordinate() {
+        let r = roster();
+        assert!(completions_for(&r, "", 2, "setblock ").matches.contains(&"~".to_string()));
+        assert!(completions_for(&r, "", 2, "setblock 1 ~").matches.contains(&"~".to_string()));
+        assert!(completions_for(&r, "", 0, "setblock ").matches.is_empty());
+    }
+
+    #[test]
     fn completion_needs_op_level_and_a_player_prefix() {
         let r = roster();
-        assert_eq!(completions(&r, 0, "op St").matches.len(), 0);
-        let c = completions(&r, 4, "op ");
+        assert_eq!(completions_for(&r, "", 0, "op St").matches.len(), 0);
+        let c = completions_for(&r, "", 4, "op ");
         assert_eq!((c.start, c.length), (3, 0));
-        let c = completions(&r, 4, "op St");
+        let c = completions_for(&r, "", 4, "op St");
         assert_eq!((c.start, c.length), (3, 2));
-        assert!(completions(&r, 4, "op St 2").matches.is_empty());
+        assert!(completions_for(&r, "", 4, "op St 2").matches.is_empty());
     }
 
     #[test]
@@ -517,6 +695,83 @@ mod tests {
         r.join("Steve", [3; 16], crate::roster::Pose { x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: true });
         assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "gamemode survival steve"), vec!["Set Steve to survival".to_string()]);
         assert_eq!(run(&r, "Steve", 2, "gamemode creative"), vec!["Set Steve to creative".to_string()]);
+    }
+
+    #[test]
+    fn op_defaults_to_level_four() {
+        let r = roster();
+        r.join("Steve", [4; 16], crate::roster::Pose { x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: true });
+        assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "op Steve"), vec!["Set Steve to level 4".to_string()]);
+        assert_eq!(r.level("Steve"), 4);
+    }
+
+    #[test]
+    fn debug_tps_toggles_only_with_debug_utils() {
+        let mut r = roster();
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug tick display")[0].starts_with("Unknown command: debug"));
+        r.set_debug_utils(true);
+        r.join("Steve", [5; 16], crate::roster::Pose { x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: true });
+        assert_eq!(run(&r, "Steve", 4, "debug tick display"), vec!["Tick display on.".to_string()]);
+        assert_eq!(run(&r, "Steve", 4, "debug tick display"), vec!["Tick display off.".to_string()]);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug tick display")[0].starts_with("Only players"));
+    }
+
+    #[test]
+    fn tick_goal_and_fixed_mode() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal 40"), vec!["Tick goal set to 40 per second.".to_string()]);
+        assert_eq!(r.tick_settings().0, 40.0);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal -1")[0].starts_with("Tick goal must"));
+        assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal 5000"), vec!["Tick goal set to 5000 per second.".to_string()]);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal nope")[0].starts_with("Tick goal must"));
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug tick fixed")[0].starts_with("Fixed ticks on at 5000"));
+        assert!(r.tick_settings().1);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug tick fixed")[0].starts_with("Fixed ticks off"));
+        assert!(!r.tick_settings().1);
+    }
+
+    #[test]
+    fn tick_goal_accepts_unlimited() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal unlimited"), vec!["Tick goal unlimited.".to_string()]);
+        assert!(r.tick_settings().0.is_infinite());
+    }
+
+    #[test]
+    fn tick_goal_presets_and_pause() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal 0"), vec!["Ticks paused.".to_string()]);
+        assert_eq!(r.tick_settings().0, 0.0);
+        assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "debug tick goal 20"), vec!["Tick goal set to 20 per second.".to_string()]);
+        assert_eq!(r.tick_settings().0, 20.0);
+    }
+
+    #[test]
+    fn giveall_parses_pace_and_amount() {
+        assert!(matches!(parse_pace("wait"), Some(GivePace::Tick)));
+        assert!(matches!(parse_pace("20"), Some(GivePace::Every(_))));
+        assert!(parse_pace("0").is_none());
+        assert_eq!(parse_give_amount("1"), Some(GiveAmount::Count(1)));
+        assert_eq!(parse_give_amount("stack"), Some(GiveAmount::Stack));
+        assert_eq!(parse_give_amount("overstack"), Some(GiveAmount::Count(65)));
+        assert!(parse_give_amount("0").is_none());
+    }
+
+    #[test]
+    fn giveall_gives_then_removes_each_item() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        r.join("Steve", [8; 16], crate::roster::Pose { x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: true });
+        assert!(run(&r, "Steve", 4, "debug item giveall wait 1").is_empty());
+        assert!(run(&r, "Steve", 4, "debug item giveall wait 1")[0].contains("already"));
+        let now = std::time::Instant::now();
+        r.give_step(now); // gives item 0
+        r.give_step(now); // removes it
+        r.give_step(now); // gives item 1
+        assert!(r.give_job_running());
     }
 
     #[test]

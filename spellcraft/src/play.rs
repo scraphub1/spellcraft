@@ -6,6 +6,7 @@
 //! players, sends Keep Alive every 15 seconds, and applies the client's
 //! inventory changes. Chat and everything else are ignored.
 
+use crate::placement;
 use crate::blocks;
 use crate::command;
 use crate::chunk;
@@ -192,7 +193,53 @@ where
 }
 
 /// Handles one packet from the client. Packets this server doesn't use are ignored.
+/// A packet that fails to parse is reported with its ID, name, and bytes.
 async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut Player, packet: Packet) -> io::Result<()> {
+    match handle_packet(w, roster, me, &packet).await {
+        Ok(()) => Ok(()),
+        Err(e) => Err(describe_packet_error(e, &packet)),
+    }
+}
+
+/// Largest packet body printed in full in an error. Longer ones are cut off.
+const MAX_DUMP_BYTES: usize = 2048;
+
+/// Adds the packet's ID, name, size, and bytes to a parse error.
+fn describe_packet_error(e: io::Error, packet: &Packet) -> io::Error {
+    let shown = packet.data.len().min(MAX_DUMP_BYTES);
+    let hex: Vec<String> = packet.data[..shown].iter().map(|b| format!("{b:02x}")).collect();
+    let cut = if packet.data.len() > shown { " ... (cut off)" } else { "" };
+    io::Error::new(
+        e.kind(),
+        format!(
+            "bad packet {:#04x} ({}), {} bytes: {e}\n  bytes: {}{cut}",
+            packet.id,
+            serverbound_name(packet.id),
+            packet.data.len(),
+            hex.join(" ")
+        ),
+    )
+}
+
+fn serverbound_name(id: i32) -> &'static str {
+    match id {
+        SB_TELEPORT_CONFIRM => "teleport_confirm",
+        SB_WINDOW_CLICK => "window_click",
+        SB_BLOCK_DIG => "block_dig",
+        SB_KEEP_ALIVE => "keep_alive",
+        SB_POSITION => "position",
+        SB_POSITION_LOOK => "position_look",
+        SB_LOOK => "look",
+        SB_FLYING => "flying",
+        SB_HELD_ITEM_SLOT => "held_item_slot",
+        SB_CREATIVE_SLOT => "set_creative_slot",
+        SB_ARM_ANIMATION => "arm_animation",
+        SB_USE_ITEM => "use_item",
+        _ => "other",
+    }
+}
+
+async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut Player, packet: &Packet) -> io::Result<()> {
     let id = me.entity_id;
     match packet.id {
         SB_POSITION | SB_POSITION_LOOK | SB_LOOK | SB_FLYING => {
@@ -248,9 +295,23 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
             let changes = match status {
                 DIG_BREAK_START | DIG_BREAK_FINISH => {
                     let pos = BlockPos::new(x, y, z);
+                    let before = roster.block(pos);
                     if roster.set_block(pos, sanctum::AIR) {
                         // Sent before the acknowledgement, so the client doesn't drop its prediction early.
                         send_block_change(w, pos, sanctum::AIR).await?;
+                        // Two-block items (doors, beds) break both halves.
+                        if let Some(off) = placement::partner_offset(before) {
+                            let other = shifted(pos, off);
+                            if placement::same_block(before, roster.block(other)) && roster.set_block(other, sanctum::AIR) {
+                                send_block_change(w, other, sanctum::AIR).await?;
+                            }
+                        }
+                        // A door standing on the block that broke falls with it.
+                        let above = shifted(pos, (0, 1, 0));
+                        let above_state = roster.block(above);
+                        if placement::is_door(above_state) && placement::partner_offset(above_state) == Some((0, 1, 0)) {
+                            remove_pair(w, roster, above, above_state).await?;
+                        }
                     }
                     Vec::new()
                 }
@@ -277,18 +338,81 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
             let hand = rd.varint()?;
             let (x, y, z) = rd.block_pos()?;
             let direction = rd.varint()?;
-            rd.skip(4 * 3 + 1)?; // cursor position and inside-block flag
+            let cursor_x = rd.f32()?;
+            let cursor_y = rd.f32()?;
+            let cursor_z = rd.f32()?;
+            rd.skip(1)?; // inside-block flag
             let sequence = rd.varint()?;
+            // Right-clicking a door, trapdoor, or lever toggles it, and places nothing.
+            let clicked = BlockPos::new(x, y, z);
+            let clicked_state = roster.block(clicked);
+            if placement::is_door(clicked_state) {
+                toggle_door(w, roster, clicked, clicked_state).await?;
+                send_ack(w, sequence).await?;
+                return Ok(());
+            }
+            // Trapdoors and levers switch on their own block.
+            if let Some(next) = placement::toggled(clicked_state) {
+                if roster.set_block(clicked, next) {
+                    send_block_change(w, clicked, next).await?;
+                }
+                send_ack(w, sequence).await?;
+                return Ok(());
+            }
             let held = roster.item_in_hand(id, hand == 1);
             let state = held
                 .as_deref()
                 .and_then(crate::roster::slot_item_id)
-                .and_then(blocks::block_for_item);
-            if let Some(state) = state {
+                .and_then(blocks::block_for_item)
+                .map(|item_state| {
+                    let placed = placement::state_for_placement(item_state, direction, cursor_y, roster.yaw_of(id));
+                    // Full blocks beside the door, counted over its lower and upper halves.
+                    let (left_full, right_full) = match placement::door_sides(placed) {
+                        Some((left, right)) => {
+                            let at = offset_pos(offset(BlockPos::new(x, y, z), direction), left);
+                            let count = |o: BlockPos| -> u8 {
+                                [o, shifted(o, (0, 1, 0))]
+                                    .iter()
+                                    .filter(|p| placement::is_full(roster.block(**p)))
+                                    .count() as u8
+                            };
+                            (count(at), count(offset_pos(offset(BlockPos::new(x, y, z), direction), right)))
+                        }
+                        None => (0, 0),
+                    };
+                    placement::door_hinge(placed, cursor_x, cursor_z, left_full, right_full)
+                });
+            // Spectators place nothing. Creative mode keeps the item; other modes use one.
+            let mode = roster.gamemode_of(id);
+            if let Some(state) = state.filter(|_| mode != SPECTATOR) {
                 let pos = offset(BlockPos::new(x, y, z), direction);
-                if roster.set_block(pos, state) {
+                // Two-block items (doors, beds) need the second position free, and place both halves.
+                let second = placement::second_half(state).map(|(off, st)| (shifted(pos, off), st));
+                // Doors need a solid block beneath them.
+                let supported = !placement::is_door(state) || placement::is_full(roster.block(shifted(pos, (0, -1, 0))));
+                let fits = supported
+                    && !roster.blocked_by_player(pos, state)
+                    && match second {
+                        Some((other, other_state)) => {
+                            roster.block(other) == sanctum::AIR && !roster.blocked_by_player(other, other_state)
+                        }
+                        None => true,
+                    };
+                if fits && roster.set_block(pos, state) {
                     // Sent before the acknowledgement, so the client doesn't drop its prediction early.
                     send_block_change(w, pos, state).await?;
+                    if let Some((other, other_state)) = second {
+                        if roster.set_block(other, other_state) {
+                            send_block_change(w, other, other_state).await?;
+                        }
+                    }
+                    if mode != 1 {
+                        let changes = roster.consume_in_hand(id, hand == 1);
+                        sync_slots(w, roster, id, changes).await?;
+                    }
+                } else {
+                    // Refused: send the real block back so the client drops its prediction.
+                    send_block_change(w, pos, roster.block(pos)).await?;
                 }
             }
             send_ack(w, sequence).await?;
@@ -306,7 +430,7 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
             let mut rd = Reader::new(&packet.data);
             let transaction = rd.varint()?;
             let text = rd.string(32767)?;
-            let c = command::completions(roster, roster.level(&me.name), &text);
+            let c = command::completions_for(roster, &me.name, roster.level(&me.name), &text);
             let mut body = Writer::new();
             body.varint(transaction);
             body.varint(c.start as i32);
@@ -333,6 +457,42 @@ async fn on_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &mut P
 }
 
 /// Acknowledges a dig or place, so the client stops waiting on its prediction.
+/// Toggles a door open or closed, on both of its halves.
+async fn toggle_door<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: BlockPos, state: u16) -> io::Result<()> {
+    let Some(open) = placement::bool_property(state, "open") else {
+        return Ok(());
+    };
+    let next = placement::with_bool(state, "open", !open);
+    if roster.set_block(pos, next) {
+        send_block_change(w, pos, next).await?;
+    }
+    if let Some(off) = placement::partner_offset(state) {
+        let other = shifted(pos, off);
+        let other_state = roster.block(other);
+        if placement::same_block(state, other_state) {
+            let other_next = placement::with_bool(other_state, "open", !open);
+            if roster.set_block(other, other_next) {
+                send_block_change(w, other, other_next).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Breaks a two-block item (door or bed) at `pos`, and its other half.
+async fn remove_pair<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: BlockPos, state: u16) -> io::Result<()> {
+    if roster.set_block(pos, sanctum::AIR) {
+        send_block_change(w, pos, sanctum::AIR).await?;
+    }
+    if let Some(off) = placement::partner_offset(state) {
+        let other = shifted(pos, off);
+        if placement::same_block(state, roster.block(other)) && roster.set_block(other, sanctum::AIR) {
+            send_block_change(w, other, sanctum::AIR).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn send_ack<W: AsyncWrite + Unpin>(w: &mut W, sequence: i32) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(sequence);
@@ -388,6 +548,17 @@ async fn send_game_mode_info<W: AsyncWrite + Unpin>(w: &mut W, uuid: [u8; 16], m
     write_packet(w, PLAYER_INFO, &body.into_bytes()).await
 }
 
+/// Shows a line above the hotbar, at the bottom of the screen.
+async fn send_action_bar<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result<()> {
+    let end = text.len().min(u16::MAX as usize);
+    let mut body = Writer::new();
+    body.bytes(&[0x08]); // TAG_String, unnamed root
+    body.u16(end as u16);
+    body.bytes(&text.as_bytes()[..end]);
+    body.bool(true); // action bar
+    write_packet(w, SYSTEM_CHAT, &body.into_bytes()).await
+}
+
 /// Tells a client its operator level, so the client shows the menus that level allows.
 async fn send_op_level<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, level: u8) -> io::Result<()> {
     let mut body = Writer::new();
@@ -406,6 +577,15 @@ async fn send_block_change<W: AsyncWrite + Unpin>(w: &mut W, pos: BlockPos, stat
 
 /// The block one step from `pos` on the given face. Faces are numbered as in
 /// Minecraft: down, up, north, south, west, east.
+fn offset_pos(pos: BlockPos, delta: (i32, i32, i32)) -> BlockPos {
+    shifted(pos, delta)
+}
+
+/// The position `(dx, dy, dz)` away from `pos`.
+fn shifted(pos: BlockPos, (dx, dy, dz): (i32, i32, i32)) -> BlockPos {
+    BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz)
+}
+
 fn offset(pos: BlockPos, face: i32) -> BlockPos {
     match face {
         0 => BlockPos::new(pos.x, pos.y - 1, pos.z),
@@ -533,6 +713,8 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     send_window_items(w, me).await?;
 
     // Tab list and entities: everyone who is here, including this player.
+    let others: Vec<Player> = others.iter().filter(|p| visible(me.gamemode, p.gamemode)).cloned().collect();
+    let others = &others[..];
     let mut listed: Vec<&Player> = others.iter().collect();
     listed.push(me);
     send_player_info(w, &listed).await?;
@@ -545,47 +727,94 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
 
 /// Reacts to a roster event about another player. Events about this player
 /// are already reflected in what the client has.
+/// Game mode of a spectator. Spectators are hidden from everyone else.
+const SPECTATOR: u8 = 3;
+
+/// Whether a viewer in `viewer_mode` can see a player in `target_mode`.
+/// Spectators are visible only to spectators.
+fn visible(viewer_mode: u8, target_mode: u8) -> bool {
+    target_mode != SPECTATOR || viewer_mode == SPECTATOR
+}
+
+/// Shows another player to a client: tab list, then the entity.
+async fn show_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    send_player_info(w, &[p]).await?;
+    send_spawn(w, p).await?;
+    send_equipment(w, p).await
+}
+
+/// Removes another player from a client: the entity, then the tab list.
+async fn hide_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
+    let mut destroy = Writer::new();
+    destroy.varint(1);
+    destroy.varint(p.entity_id);
+    write_packet(w, ENTITY_DESTROY, &destroy.into_bytes()).await?;
+    let mut body = Writer::new();
+    body.varint(1);
+    body.uuid(&p.uuid);
+    write_packet(w, PLAYER_REMOVE, &body.into_bytes()).await
+}
+
 async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, event: Event) -> io::Result<()> {
+    let viewer = roster.gamemode_of(me.entity_id);
     match event {
-        Event::Joined(p) if p.entity_id != me.entity_id => {
+        Event::Joined(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => {
             send_player_info(w, &[&p]).await?;
             send_spawn(w, &p).await?;
             send_equipment(w, &p).await
         }
-        Event::Moved(p) if p.entity_id != me.entity_id => {
+        Event::Moved(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => {
             send_teleport(w, &p).await?;
             send_head_rotation(w, &p).await
         }
-        Event::Equipped(p) if p.entity_id != me.entity_id => send_equipment(w, &p).await,
+        Event::Equipped(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => send_equipment(w, &p).await,
         Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
         Event::Chat(text) => send_system(w, &text).await,
-        Event::GameMode { entity_id, uuid, mode } => {
-            if entity_id == me.entity_id {
-                send_game_mode(w, mode).await?;
+        Event::SetSlot { entity_id, slot, item } if entity_id == me.entity_id => {
+            send_slot(w, slot as i16, &item, roster.state_id(me.entity_id)).await
+        }
+        Event::Whisper { entity_id, text } if entity_id == me.entity_id => send_system(w, &text).await,
+        Event::Tps(tps) if roster.tps_on(me.entity_id) => send_action_bar(w, &format!("TPS: {tps:.1}")).await,
+        Event::Tps(_) => Ok(()),
+        Event::GameMode { player, previous } if player.entity_id == me.entity_id => {
+            // This client changed mode: its own abilities, then who it can now see.
+            send_game_mode(w, player.gamemode).await?;
+            for other in roster.players_snapshot() {
+                if other.entity_id == me.entity_id {
+                    continue;
+                }
+                let was = visible(previous, other.gamemode);
+                let now = visible(player.gamemode, other.gamemode);
+                if !was && now {
+                    show_player(w, &other).await?;
+                } else if was && !now {
+                    hide_player(w, &other).await?;
+                }
             }
-            send_game_mode_info(w, uuid, mode).await
+            send_game_mode_info(w, player.uuid, player.gamemode).await
+        }
+        Event::GameMode { player, previous } => {
+            let was = visible(viewer, previous);
+            let now = visible(viewer, player.gamemode);
+            match (was, now) {
+                (false, true) => show_player(w, &player).await,
+                (true, false) => hide_player(w, &player).await,
+                (true, true) => send_game_mode_info(w, player.uuid, player.gamemode).await,
+                (false, false) => Ok(()),
+            }
         }
         Event::Permissions(name) if name == me.name => {
             write_packet(w, DECLARE_COMMANDS, &command::declare(roster.level(&me.name), roster.debug_utils())).await?;
             send_op_level(w, me.entity_id, roster.level(&me.name)).await
         }
         Event::Permissions(_) => Ok(()),
-        Event::Swung { entity_id, off_hand } if entity_id != me.entity_id => {
+        Event::Swung { entity_id, off_hand } if entity_id != me.entity_id && visible(viewer, roster.gamemode_of(entity_id)) => {
             let mut body = Writer::new();
             body.varint(entity_id);
             body.u8(if off_hand { ANIMATION_SWING_OFF } else { ANIMATION_SWING_MAIN });
             write_packet(w, ENTITY_ANIMATION, &body.into_bytes()).await
         }
-        Event::Left(p) if p.entity_id != me.entity_id => {
-            let mut body = Writer::new();
-            body.varint(1);
-            body.uuid(&p.uuid);
-            write_packet(w, PLAYER_REMOVE, &body.into_bytes()).await?;
-            let mut destroy = Writer::new();
-            destroy.varint(1);
-            destroy.varint(p.entity_id);
-            write_packet(w, ENTITY_DESTROY, &destroy.into_bytes()).await
-        }
+        Event::Left(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => hide_player(w, &p).await,
         _ => Ok(()),
     }
 }
@@ -704,6 +933,14 @@ fn pack_position(x: i32, y: i32, z: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectators_are_visible_only_to_spectators() {
+        assert!(visible(1, 1));
+        assert!(!visible(1, 3));
+        assert!(visible(3, 3));
+        assert!(visible(3, 1));
+    }
 
     #[test]
     fn faces_step_to_the_neighbouring_block() {
