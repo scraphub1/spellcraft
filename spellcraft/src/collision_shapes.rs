@@ -6505,6 +6505,7 @@ pub static STATE_SHAPES: &[u16] = &[
 ];
 
 /// The vertical extent (min, max) of a state's collision boxes, or `None` if it has none.
+#[cfg(test)]
 pub fn y_extent(state: u16) -> Option<(f64, f64)> {
     let id = *STATE_SHAPES.get(state as usize)? as usize;
     let boxes = SHAPES.get(id)?;

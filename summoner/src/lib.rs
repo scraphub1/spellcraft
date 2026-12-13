@@ -6,6 +6,8 @@
 //! here.
 
 use std::io;
+pub mod skins;
+
 use incantation::{PacketRead, PacketWrite};
 
 pub type Uuid = [u8; 16];
@@ -20,11 +22,13 @@ pub struct Player {
     pub name: String,
     pub uuid: Uuid,
     pub mode: Mode,
+    /// The player's Mojang skin, if their name is a Mojang account with one.
+    pub textures: Option<skins::Textures>,
 }
 
 /// Prints a line tagged `[summoner]`.
 fn log(msg: &str) {
-    println!("[summoner] {msg}");
+    incantation::log_line!("[summoner] {msg}");
 }
 
 /// Runs the login exchange. Returns the player on success, or `None` if the
@@ -40,7 +44,7 @@ where
     let Some(name) = spellbook::read_login_start(r).await? else {
         return Ok(None);
     };
-    log(&format!("{name} login start, protocol {client_protocol}, {mode:?} mode"));
+    log(&format!("{name} login start"));
 
     if !spellbook::joinable(client_protocol) {
         log(&format!("{name} refused: protocol {client_protocol} can't join yet"));
@@ -63,8 +67,15 @@ where
         return Ok(None);
     }
 
-    log(&format!("{name} logged in"));
-    Ok(Some(Player { name, uuid, mode }))
+    // Look the name up on Mojang, so the log can say whether it is a real account.
+    let (account, textures) = skins::fetch(&name).await;
+    let account = match (account, textures.is_some()) {
+        (true, true) => "account detected, skin found",
+        (true, false) => "account detected, no skin data",
+        (false, _) => "no account detected",
+    };
+    log(&format!("{name} logged in, {account}"));
+    Ok(Some(Player { name, uuid, mode, textures }))
 }
 
 /// UUID that offline-mode servers assign: MD5 of "OfflinePlayer:<name>",

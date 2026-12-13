@@ -57,6 +57,11 @@ struct GiveJob {
     next_at: Instant,
 }
 
+pub use summoner::skins::Textures;
+
+/// Every skin layer shown, until a client says otherwise: hat, jacket, both sleeves, both pant legs, cape.
+pub const DEFAULT_SKIN_PARTS: u8 = 0x7F;
+
 /// Game mode for new players: creative, as on the rest of the server.
 pub const DEFAULT_GAMEMODE: u8 = 1;
 
@@ -102,6 +107,10 @@ pub struct Player {
     pub gamemode: u8,
     /// Entity flags shown to others: 0x02 sneaking, 0x08 sprinting.
     pub flags: u8,
+    /// Which skin layers the player shows (hat, jacket, sleeves, pants, cape), from their client's settings.
+    pub skin_parts: u8,
+    /// The player's skin, from Mojang. `None` shows the default skin.
+    pub textures: Option<Textures>,
     /// The open crafting table, if any: its position, then slot 0 the result and
     /// slots 1 to 9 the grid. The grid is kept at the table's position.
     pub crafting: Option<(BlockPos, Vec<Vec<u8>>)>,
@@ -167,7 +176,7 @@ pub enum Event {
     /// A player mined a block. `value` is their total of that block, for the statistics screen.
     Mined { entity_id: i32, block: i32, value: i32 },
     /// A player's entity flags changed (sneaking, sprinting). Others see the new flags.
-    Posture { entity_id: i32, flags: u8 },
+    Posture { entity_id: i32, flags: u8, skin_parts: u8 },
     /// A player's operator level changed, so their command tree must be resent.
     Permissions(String),
     Left(Player),
@@ -648,7 +657,15 @@ impl Roster {
 
     /// Adds a player with an empty inventory. The receiver is subscribed before
     /// the snapshot is taken, so no join or move is missed in between.
+    /// Joins a player without a skin.
+    #[cfg(test)]
     pub fn join(&self, name: &str, uuid: Uuid, pose: Pose) -> Session {
+        self.join_skinned(name, uuid, pose, None)
+    }
+
+    /// Joins a player with their skin, if they have one. The skin is set before
+    /// anyone is told about the join, so every client gets it.
+    pub fn join_skinned(&self, name: &str, uuid: Uuid, pose: Pose, textures: Option<Textures>) -> Session {
         let mut players = self.players();
         let events = self.events.subscribe();
         let me = Player {
@@ -662,6 +679,8 @@ impl Roster {
             state_id: 0,
             gamemode: DEFAULT_GAMEMODE,
             flags: 0,
+            skin_parts: DEFAULT_SKIN_PARTS,
+            textures: textures.clone(),
             crafting: None,
             temp: None,
         };
@@ -686,7 +705,18 @@ impl Roster {
             let flags = if on { p.flags | bit } else { p.flags & !bit };
             if flags != p.flags {
                 p.flags = flags;
-                let _ = self.events.send(Event::Posture { entity_id, flags });
+                let _ = self.events.send(Event::Posture { entity_id, flags, skin_parts: p.skin_parts });
+            }
+        }
+    }
+
+    /// Sets which skin layers a player shows, from their client's settings. Others are told.
+    pub fn set_skin_parts(&self, entity_id: i32, parts: u8) {
+        let mut players = self.players();
+        if let Some(p) = players.get_mut(&entity_id) {
+            if p.skin_parts != parts {
+                p.skin_parts = parts;
+                let _ = self.events.send(Event::Posture { entity_id, flags: p.flags, skin_parts: parts });
             }
         }
     }
@@ -1585,6 +1615,27 @@ mod tests {
         assert_eq!(r.take_block(pos), Some(stone));
         assert_eq!(r.take_block(pos), None);
         assert_eq!(r.block(pos), sanctum::AIR);
+    }
+
+    #[test]
+    fn skin_parts_are_sent_to_others_when_set() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [9; 16], Pose { x: 0.5, y: 64.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true });
+        let id = session.me.entity_id;
+        assert_eq!(r.players().get(&id).unwrap().skin_parts, DEFAULT_SKIN_PARTS);
+        let mut events = session.events;
+        while events.try_recv().is_ok() {}
+        r.set_skin_parts(id, 0x3C);
+        let sent: Vec<u8> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                Event::Posture { entity_id, skin_parts, .. } if entity_id == id => Some(skin_parts),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![0x3C]);
+        // Setting the same value again sends nothing.
+        r.set_skin_parts(id, 0x3C);
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

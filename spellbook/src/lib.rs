@@ -192,7 +192,7 @@ pub fn login_success(client_protocol: i32, uuid: &[u8; 16], name: &str) -> Optio
 
 /// Prints a line tagged `[spellbook]`.
 pub fn log(msg: &str) {
-    println!("[spellbook] {msg}");
+    incantation::log_line!("[spellbook] {msg}");
 }
 
 /// Builds a player's Login Success payload for their client version and logs

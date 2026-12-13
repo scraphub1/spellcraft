@@ -51,7 +51,7 @@ impl Config {
     pub fn load() -> Self {
         match std::fs::read_to_string(SETTINGS_FILE) {
             Ok(text) => Self::from_json(&text).unwrap_or_else(|e| {
-                eprintln!("[spellcraft] {SETTINGS_FILE} is not valid ({e}); using built-in settings");
+                incantation::log_error!("[spellcraft] {SETTINGS_FILE} is not valid ({e}); using built-in settings");
                 Self::from_json(BUILT_IN).expect("built-in settings are valid")
             }),
             Err(_) => Self::from_json(BUILT_IN).expect("built-in settings are valid"),

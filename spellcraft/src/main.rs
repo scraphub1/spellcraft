@@ -33,7 +33,7 @@ async fn main() -> io::Result<()> {
     let mut roster = roster::Roster::new(&cfg.ops);
     roster.set_debug_utils(debug);
     if debug {
-        println!("[spellcraft] debug utilities enabled (--debugutils)");
+        incantation::log_line!("[spellcraft] debug utilities enabled (--debugutils)");
     }
     let roster = Arc::new(roster);
     if debug {
@@ -44,15 +44,15 @@ async fn main() -> io::Result<()> {
             .expect("start tick thread");
     }
     tokio::spawn(console(roster.clone()));
-    println!("[spellbook] joinable protocols: {}", spellbook::joinable_summary());
+    incantation::log_line!("[spellbook] joinable protocols: {}", spellbook::joinable_summary());
     let listener = TcpListener::bind(&cfg.bind).await?;
-    println!("spellcraft listening on {}", cfg.bind);
+    incantation::log_line!("spellcraft listening on {}. Offline mode", cfg.bind);
 
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
-                eprintln!("accept failed: {e}");
+                incantation::log_error!("accept failed: {e}");
                 continue;
             }
         };
@@ -63,7 +63,7 @@ async fn main() -> io::Result<()> {
                 Ok(()) => {}
                 // Clients that close early (status probes, scanners) are normal.
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
-                Err(e) => eprintln!("connection error: {e}"),
+                Err(e) => incantation::log_error!("connection error: {e}"),
             }
         });
     }
@@ -80,7 +80,7 @@ async fn console(roster: Arc<roster::Roster>) {
             continue;
         }
         for reply in command::run(&roster, command::CONSOLE, command::CONSOLE_LEVEL, line) {
-            println!("{reply}");
+            incantation::log_line!("{reply}");
         }
     }
 }

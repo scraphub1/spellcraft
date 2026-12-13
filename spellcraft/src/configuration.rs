@@ -24,6 +24,8 @@ const SELECT_KNOWN_PACKS: i32 = 0x0E;
 // Serverbound IDs, protocol 767.
 const SERVERBOUND_SELECT_KNOWN_PACKS: i32 = 0x07;
 const SERVERBOUND_FINISH_ACK: i32 = 0x03;
+/// Client information (settings), sent during configuration.
+const SERVERBOUND_SETTINGS: i32 = 0x00;
 
 const CORE_PACK: (&str, &str, &str) = ("minecraft", "core", "1.21.1");
 
@@ -34,7 +36,7 @@ const MAX_IGNORED_PACKETS: usize = 64;
 /// Runs the configuration state. Returns `Ok(true)` when the client has
 /// acknowledged Finish Configuration, and `Ok(false)` if it refused: it
 /// doesn't have the core pack.
-pub async fn run<R, W>(r: &mut R, w: &mut W) -> io::Result<bool>
+pub async fn run<R, W>(r: &mut R, w: &mut W, skin_parts: &mut u8) -> io::Result<bool>
 where
     R: PacketRead,
     W: PacketWrite,
@@ -48,7 +50,7 @@ where
     write_packet(w, SELECT_KNOWN_PACKS, &offer.into_bytes()).await?;
 
     // 2. Read the client's answer.
-    let answer = wait_for(r, SERVERBOUND_SELECT_KNOWN_PACKS).await?;
+    let answer = wait_for(r, SERVERBOUND_SELECT_KNOWN_PACKS, skin_parts).await?;
     if !known_core(&answer)? {
         send_disconnect(w, "This server needs the vanilla core pack").await?;
         return Ok(false);
@@ -74,12 +76,12 @@ where
     write_packet(w, FINISH_CONFIGURATION, &[]).await?;
 
     // 5. Wait for the client to acknowledge.
-    wait_for(r, SERVERBOUND_FINISH_ACK).await?;
+    wait_for(r, SERVERBOUND_FINISH_ACK, skin_parts).await?;
     Ok(true)
 }
 
 /// Reads packets until one with `id` arrives, skipping others. Returns its payload.
-async fn wait_for<R>(r: &mut R, id: i32) -> io::Result<Vec<u8>>
+async fn wait_for<R>(r: &mut R, id: i32, skin_parts: &mut u8) -> io::Result<Vec<u8>>
 where
     R: PacketRead,
 {
@@ -87,6 +89,15 @@ where
         let packet: Packet = read_packet(r).await?;
         if packet.id == id {
             return Ok(packet.data);
+        }
+        if packet.id == SERVERBOUND_SETTINGS {
+            // Client information: locale, view distance, chat flags, chat colours, then the skin parts.
+            let mut rd = Reader::new(&packet.data);
+            rd.string(16)?;
+            rd.u8()?;
+            rd.varint()?;
+            rd.bool()?;
+            *skin_parts = rd.u8()?;
         }
     }
     Err(io::Error::new(io::ErrorKind::InvalidData, format!("no packet {id:#04x} from client")))

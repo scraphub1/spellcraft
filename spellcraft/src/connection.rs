@@ -57,13 +57,14 @@ pub async fn handle(stream: TcpStream, cfg: Arc<Config>, roster: Arc<Roster>) ->
             let player = summoner::login(&mut reader, &mut writer, protocol_version, Mode::Offline).await?;
             if let Some(player) = player {
                 if protocol_version == spellbook::NATIVE {
-                    if crate::configuration::run(&mut reader, &mut writer).await? {
-                        crate::play::run(reader, &mut writer, &player.name, player.uuid, &cfg, &roster).await?;
+                    let mut skin_parts = crate::roster::DEFAULT_SKIN_PARTS;
+                    if crate::configuration::run(&mut reader, &mut writer, &mut skin_parts).await? {
+                        crate::play::run(reader, &mut writer, &player.name, player.uuid, skin_parts, player.textures, &cfg, &roster).await?;
                     } else {
-                        println!("[spellcraft] {} refused: missing core pack", player.name);
+                        incantation::log_line!("[spellcraft] {} refused: missing core pack", player.name);
                     }
                 } else {
-                    println!("[spellcraft] {} configuration for protocol {protocol_version} is not translated yet", player.name);
+                    incantation::log_line!("[spellcraft] {} configuration for protocol {protocol_version} is not translated yet", player.name);
                 }
             }
             Ok(())

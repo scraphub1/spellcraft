@@ -2,6 +2,7 @@
 //! framing, and the handshake packet.
 
 pub mod link;
+pub mod log;
 pub mod net;
 pub use link::{Link, PacketRead, PacketWrite, Threshold};
 pub use net::{BYTES_IN, BYTES_OUT, PACKETS_OUT};

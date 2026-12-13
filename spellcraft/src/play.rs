@@ -299,6 +299,8 @@ const ENTITY_METADATA: i32 = 0x58;
 const SB_USE_ITEM: i32 = 0x39;
 const SB_BLOCK_PLACE: i32 = 0x38;
 const SB_CHAT_COMMAND: i32 = 0x04;
+/// Serverbound client settings: locale, view distance, chat, skin parts, and more.
+const SB_SETTINGS: i32 = 0x0A;
 const SB_CHAT_MESSAGE: i32 = 0x06;
 const SB_TAB_COMPLETE: i32 = 0x0B;
 const TAB_COMPLETE: i32 = 0x10;
@@ -355,7 +357,16 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Joins the player, runs their session until they leave, and removes them
 /// from the roster. `reader` is moved into a task that forwards packets.
-pub async fn run<R, W>(reader: R, w: &mut W, name: &str, uuid: [u8; 16], cfg: &Config, roster: &Roster) -> io::Result<()>
+pub async fn run<R, W>(
+    reader: R,
+    w: &mut W,
+    name: &str,
+    uuid: [u8; 16],
+    skin_parts: u8,
+    textures: Option<roster::Textures>,
+    cfg: &Config,
+    roster: &Roster,
+) -> io::Result<()>
 where
     R: PacketRead + Send + 'static,
     W: PacketWrite,
@@ -369,14 +380,16 @@ where
         pitch: 0.0,
         on_ground: false,
     };
-    let session = roster.join(name, uuid, start);
+    let session = roster.join_skinned(name, uuid, start, textures);
     let entity_id = session.me.entity_id;
-    println!("[spellcraft] {name} joined the world as entity {entity_id}");
+    // The client sent its skin layers during configuration, before the player existed.
+    roster.set_skin_parts(entity_id, skin_parts);
+    incantation::log_line!("[spellcraft] {name} joined the world");
 
     let result = session_loop(reader, w, cfg, roster, session).await;
 
     roster.leave(entity_id);
-    println!("[spellcraft] {name} left");
+    incantation::log_line!("[spellcraft] {name} left");
     result
 }
 
@@ -418,7 +431,7 @@ where
         tokio::select! {
             _ = ticker.tick() => {
                 if last_reply.elapsed() > KEEP_ALIVE_TIMEOUT {
-                    println!("[spellcraft] {} timed out", me.name);
+                    incantation::log_line!("[spellcraft] {} timed out", me.name);
                     break;
                 }
                 next_id += 1;
@@ -780,6 +793,16 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
             // Plain chat goes to everyone. The message is capped at 256 characters.
             let text = Reader::new(&packet.data).string(256)?;
             roster.broadcast(format!("<{}> {}", me.name, text));
+        }
+        SB_SETTINGS => {
+            // Locale, view distance, chat flags, and chat colours come first; the skin parts follow.
+            let mut rd = Reader::new(&packet.data);
+            rd.string(16)?; // locale
+            rd.u8()?; // view distance
+            rd.varint()?; // chat flags
+            rd.bool()?; // chat colours
+            let parts = rd.u8()?;
+            roster.set_skin_parts(id, parts);
         }
         SB_TAB_COMPLETE => {
             let mut rd = Reader::new(&packet.data);
@@ -1226,6 +1249,8 @@ async fn send_join<W: PacketWrite>(w: &mut W, roster: &Roster, cfg: &Config, me:
     write_packet(w, SYNC_POSITION, &pos.into_bytes()).await?;
 
     send_abilities(w, me.gamemode).await?;
+    // The player's own skin layers, so their own character shows them too.
+    send_metadata(w, me.entity_id, me.flags, me.skin_parts).await?;
     send_mining_speed(w, me.entity_id, me.gamemode).await?;
 
     send_window_items(w, me).await?;
@@ -1239,6 +1264,8 @@ async fn send_join<W: PacketWrite>(w: &mut W, roster: &Roster, cfg: &Config, me:
     for other in others {
         send_spawn(w, other).await?;
         send_equipment(w, other).await?;
+        // Their skin layers, and sneaking or sprinting, so they show from the first frame.
+        send_metadata(w, other.entity_id, other.flags, other.skin_parts).await?;
     }
     Ok(())
 }
@@ -1259,19 +1286,23 @@ async fn show_player<W: PacketWrite>(w: &mut W, p: &Player) -> io::Result<()> {
     send_player_info(w, &[p]).await?;
     send_spawn(w, p).await?;
     send_equipment(w, p).await?;
-    if p.flags != 0 {
-        send_metadata(w, p.entity_id, p.flags).await?;
-    }
+    // Always sent: the skin layers are needed even when the player isn't sneaking or sprinting.
+    send_metadata(w, p.entity_id, p.flags, p.skin_parts).await?;
     Ok(())
 }
 
-/// Entity metadata with the entity flags (index 0, a byte). Shows sneaking and sprinting.
-async fn send_metadata<W: PacketWrite>(w: &mut W, entity_id: i32, flags: u8) -> io::Result<()> {
+/// Entity metadata: the entity flags (index 0, shows sneaking and sprinting) and the player's
+/// skin parts (index 17, which layers show). Both are bytes.
+async fn send_metadata<W: PacketWrite>(w: &mut W, entity_id: i32, flags: u8, skin_parts: u8) -> io::Result<()> {
+    const INDEX_SKIN_PARTS: u8 = 17;
     let mut body = Writer::new();
     body.varint(entity_id);
     body.u8(0); // index: entity flags
     body.varint(0); // type: byte
     body.u8(flags);
+    body.u8(INDEX_SKIN_PARTS);
+    body.varint(0); // type: byte
+    body.u8(skin_parts);
     body.u8(0xff); // end of metadata
     write_packet(w, ENTITY_METADATA, &body.into_bytes()).await
 }
@@ -1390,8 +1421,8 @@ async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Ev
             body.u8(if off_hand { ANIMATION_SWING_OFF } else { ANIMATION_SWING_MAIN });
             write_packet(w, ENTITY_ANIMATION, &body.into_bytes()).await
         }
-        Event::Posture { entity_id, flags } if entity_id != me.entity_id && visible(viewer, roster.gamemode_of(entity_id)) => {
-            send_metadata(w, entity_id, flags).await
+        Event::Posture { entity_id, flags, skin_parts } if entity_id != me.entity_id && visible(viewer, roster.gamemode_of(entity_id)) => {
+            send_metadata(w, entity_id, flags, skin_parts).await
         }
         Event::Left(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => hide_player(w, &p).await,
         _ => Ok(()),
@@ -1495,7 +1526,19 @@ async fn send_player_info<W: PacketWrite>(w: &mut W, players: &[&Player]) -> io:
     for p in players {
         body.uuid(&p.uuid);
         body.string(&p.name);
-        body.varint(0); // no profile properties (skins)
+        // Profile properties: the skin, if the player has one.
+        match &p.textures {
+            Some(t) => {
+                body.varint(1);
+                body.string("textures");
+                body.string(&t.value);
+                body.bool(t.signature.is_some());
+                if let Some(sig) = &t.signature {
+                    body.string(sig);
+                }
+            }
+            None => body.varint(0),
+        }
         body.varint(p.gamemode as i32);
         body.bool(true); // listed
     }

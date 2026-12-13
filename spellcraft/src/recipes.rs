@@ -90,7 +90,7 @@ pub fn load() -> Vec<Recipe> {
     if let Ok(text) = std::fs::read_to_string(WORLD_RECIPES) {
         match parse(&text) {
             Ok(recipes) => return recipes,
-            Err(e) => eprintln!("[spellcraft] {WORLD_RECIPES} is not valid ({e}); using defaults"),
+            Err(e) => incantation::log_error!("[spellcraft] {WORLD_RECIPES} is not valid ({e}); using defaults"),
         }
     }
     parse(DEFAULT_RECIPES).expect("built-in recipes are valid")

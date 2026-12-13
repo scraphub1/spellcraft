@@ -156,6 +156,7 @@ pub fn bool_property(state: u16, name: &str) -> Option<bool> {
 
 /// The vertical extent of a block state's collision shape, from the block's bottom, as (min, max)
 /// in blocks, from the generated table. `None` means no collision, so a player can stand in it.
+#[cfg(test)]
 pub fn collision_y(state: u16) -> Option<(f64, f64)> {
     crate::collision_shapes::y_extent(state)
 }
