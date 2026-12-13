@@ -263,6 +263,13 @@ const STATISTICS: i32 = 0x04;
 const STAT_CATEGORY_MINED: i32 = 0;
 /// World event 2001: a block broke. Its data is the broken block's state, which makes the particles and sound.
 const EVENT_BLOCK_BREAK: i32 = 2001;
+const ENTITY_UPDATE_ATTRIBUTES: i32 = 0x75;
+/// Attribute key for `player.block_break_speed` in 1.21.1.
+const ATTRIBUTE_BLOCK_BREAK_SPEED: i32 = 5;
+/// The mining speed a survival player's own client uses. The client predicts its
+/// break from this, so at this speed it never finishes a break before the server does,
+/// and the server's break sound is the only one.
+const SURVIVAL_MINING_SPEED: f64 = 0.02;
 const SYSTEM_CHAT: i32 = 0x6C;
 const ACKNOWLEDGE_DIGGING: i32 = 0x05;
 
@@ -430,8 +437,11 @@ where
             }
             event = session.events.recv() => match event {
                 Ok(event) => show(w, roster, &me, event).await?,
-                // Fell behind the broadcast; the next events still arrive.
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // Fell behind the broadcast and some events were dropped. Re-check the nearby
+                // sections so the block states on this client match the server's again.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    sync_sections(w, roster, cfg, &me, &mut section_syncs, &stream.loaded, Instant::now(), true).await?;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -549,7 +559,7 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
                     let creative = roster.gamemode_of(id) == 1;
                     if status == DIG_BREAK_START {
                         if creative {
-                            break_block(w, roster, pos, id, true).await?;
+                            break_block(w, roster, pos, id, false).await?;
                         } else {
                             // Survival: the break happens on finish, once enough time has passed.
                             let held = held_item(roster, id);
@@ -784,13 +794,15 @@ async fn break_block<W: PacketWrite>(
     roster: &Roster,
     pos: BlockPos,
     digger: i32,
-    client_broke_it: bool,
+    digger_hears: bool,
 ) -> io::Result<()> {
     if let Some(before) = roster.take_block(pos) {
         // Sent before the acknowledgement, so the client doesn't drop its prediction early.
         send_block_change(w, pos, sanctum::AIR).await?;
-        // A digger whose client broke the block already played its sound, so it's skipped.
-        let except = if client_broke_it { digger } else { 0 };
+        // A creative client breaks at once and plays its own sound, so it is skipped. A
+        // survival client is slowed (see SURVIVAL_MINING_SPEED), so the server's sound is the
+        // only one, and everyone hears it.
+        let except = if digger_hears { 0 } else { digger };
         roster.world_event(EVENT_BLOCK_BREAK, pos, before as i32, except);
         if let Some(id) = placement::block_name(before).and_then(crate::blocks::block_id) {
             roster.record_mined(digger, id);
@@ -872,6 +884,18 @@ async fn send_game_mode_info<W: PacketWrite>(w: &mut W, uuid: [u8; 16], mode: u8
     body.uuid(&uuid);
     body.varint(mode as i32);
     write_packet(w, PLAYER_INFO, &body.into_bytes()).await
+}
+
+/// Sets a player's own mining speed on their client: slow for survival, normal for creative.
+async fn send_mining_speed<W: PacketWrite>(w: &mut W, entity_id: i32, mode: u8) -> io::Result<()> {
+    let speed = if mode == 1 { 1.0 } else { SURVIVAL_MINING_SPEED };
+    let mut body = Writer::new();
+    body.varint(entity_id);
+    body.varint(1);
+    body.varint(ATTRIBUTE_BLOCK_BREAK_SPEED);
+    body.f64(speed);
+    body.varint(0); // no modifiers
+    write_packet(w, ENTITY_UPDATE_ATTRIBUTES, &body.into_bytes()).await
 }
 
 /// Shows a line above the hotbar, at the bottom of the screen.
@@ -1110,6 +1134,7 @@ async fn send_join<W: PacketWrite>(w: &mut W, roster: &Roster, cfg: &Config, me:
     write_packet(w, SYNC_POSITION, &pos.into_bytes()).await?;
 
     send_abilities(w, me.gamemode).await?;
+    send_mining_speed(w, me.entity_id, me.gamemode).await?;
 
     send_window_items(w, me).await?;
 
@@ -1187,7 +1212,7 @@ async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Ev
         Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
         Event::BreakStage { entity_id, pos, stage } => send_break_stage(w, entity_id, pos, stage).await,
         // The server times the break: when the damage from all diggers is enough, every client breaks it.
-        Event::BreakDue { pos, digger } => break_block(w, roster, pos, digger, false).await,
+        Event::BreakDue { pos, digger } => break_block(w, roster, pos, digger, true).await,
         Event::BlocksChanged { changes } => send_block_changes(w, &changes).await,
         Event::Mined { entity_id, block, value } if entity_id == me.entity_id => send_statistics(w, &[(block, value)]).await,
         Event::WorldEvent { except, .. } if except == me.entity_id => Ok(()),
@@ -1223,6 +1248,7 @@ async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Ev
         Event::GameMode { player, previous } if player.entity_id == me.entity_id => {
             // This client changed mode: its own abilities, then who it can now see.
             send_game_mode(w, player.gamemode).await?;
+            send_mining_speed(w, me.entity_id, player.gamemode).await?;
             for other in roster.players_snapshot() {
                 if other.entity_id == me.entity_id {
                     continue;

@@ -290,7 +290,8 @@ pub struct Roster {
 impl Roster {
     /// A roster with the given operator levels already set.
     pub fn new(ops: &[(String, u8)]) -> Self {
-        let (events, _) = broadcast::channel(4096);
+        // Large enough that a session falling briefly behind during a big change loses nothing.
+        let (events, _) = broadcast::channel(65536);
         let privileges = ops.iter().filter(|(_, l)| *l > 0).cloned().collect();
         Self {
             digs: Mutex::new(BTreeMap::new()),
