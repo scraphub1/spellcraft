@@ -6,13 +6,14 @@
 //! them to the client, so both sides keep the same items.
 
 use crate::armor;
+use crate::placement;
 use crate::items::ITEM_STACKS;
 use incantation::Writer;
 use std::time::{Duration, Instant};
 use sanctum::{BlockPos, Chunk, ChunkPos, World};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 pub type Uuid = [u8; 16];
@@ -99,7 +100,15 @@ pub struct Player {
     pub state_id: i32,
     /// Game mode: 0 survival, 1 creative, 2 adventure, 3 spectator.
     pub gamemode: u8,
+    /// Entity flags shown to others: 0x02 sneaking, 0x08 sprinting.
+    pub flags: u8,
+    /// The open crafting table, if any: slot 0 is the result, slots 1 to 9 the grid.
+    pub crafting: Option<Vec<Vec<u8>>>,
 }
+
+/// Entity flag bits, as the client reads them from metadata.
+pub const FLAG_SNEAKING: u8 = 0x02;
+pub const FLAG_SPRINTING: u8 = 0x08;
 
 impl Player {
     pub fn main_hand(&self) -> &[u8] {
@@ -118,21 +127,43 @@ pub enum Event {
     Equipped(Player),
     /// A player swung an arm: `off_hand` is true for the off hand.
     Swung { entity_id: i32, off_hand: bool },
+    /// Many blocks changed at once, such as from `/debug block area`. Sent in
+    /// per-section packets, so a large batch doesn't flood the event queue.
+    BlocksChanged { changes: Arc<Vec<(BlockPos, u16)>> },
     /// A block changed to a new state. Everyone in the world sees it.
     BlockChanged { pos: BlockPos, state: u16 },
     /// A chat line for everyone.
     Chat(String),
     /// The server's ticks per second, measured once a second (debug utilities).
     Tps(f64),
+    /// A new usage sample is ready. Sessions show it to players who asked.
+    StatsTick,
     /// One inventory slot of a player changed, for the debug give tool.
     SetSlot { entity_id: i32, slot: usize, item: Vec<u8> },
     /// A message for one player only.
     Whisper { entity_id: i32, text: String },
     /// A player's game mode changed from `previous` to the player's current mode.
     GameMode { player: Player, previous: u8 },
+    /// A block's crack stage changed (0 to 9), or cleared (-1). Everyone sees it.
+    BreakStage { entity_id: i32, pos: BlockPos, stage: i8 },
+    /// Progress of a dig in progress. Everyone except the digger sees it: the
+    /// digger's client animates its own dig.
+    /// An explosion's sound and particles, for everyone. Its blocks come as block changes.
+    Explosion { center: BlockPos, power: f64 },
+    /// A world event, such as a block break's particles and sound, for everyone.
+    /// `except` is the entity that should not hear it: a digger whose own client already played it.
+    WorldEvent { effect: i32, pos: BlockPos, data: i32, except: i32 },
+    /// A block has taken enough damage from its diggers. Each session breaks it.
+    BreakDue { pos: BlockPos, digger: i32 },
+    /// A player mined a block. `value` is their total of that block, for the statistics screen.
+    Mined { entity_id: i32, block: i32, value: i32 },
+    /// A player's entity flags changed (sneaking, sprinting). Others see the new flags.
+    Posture { entity_id: i32, flags: u8 },
     /// A player's operator level changed, so their command tree must be resent.
     Permissions(String),
     Left(Player),
+    /// Asks one player's client to open a debug window of the given UI code.
+    DebugWindow { entity_id: i32, code: i32 },
 }
 
 /// What a session gets when it joins.
@@ -149,7 +180,95 @@ pub type SlotChange = (usize, Vec<u8>);
 /// Game mode number for spectator.
 const SPECTATOR_MODE: u8 = 3;
 
+/// A survival dig in progress. Each tick it adds damage to its block, and the
+/// block breaks once the damage from all its diggers reaches 10.
+#[derive(Clone, Copy, Debug)]
+pub struct Dig {
+    pub pos: BlockPos,
+    /// Ticks to break the block from undamaged, with one digger.
+    pub full_ticks: f64,
+}
+
+/// Rays cast from an explosion's centre, spread evenly over a sphere.
+const RAYS: usize = 400;
+/// Strength a ray loses for each block of air it crosses, and for each solid block it breaks through.
+const AIR_DROP: f64 = 0.5;
+const BLOCK_DROP: f64 = 0.5;
+/// How far a ray moves each step, in blocks.
+const RAY_STEP: f64 = 0.3;
+
+/// A random number in [0, 1) from a seed and an index, using a splitmix hash.
+fn unit_random(seed: u64, index: u64) -> f64 {
+    let mut z = seed.wrapping_add(index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Nanoseconds since the epoch, for seeding explosions.
+fn nanos_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// Unit directions spread evenly over a sphere, using a Fibonacci spiral.
+fn fibonacci_directions(n: usize) -> Vec<[f64; 3]> {
+    let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+    (0..n)
+        .map(|i| {
+            let y = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden * i as f64;
+            [theta.cos() * r, y, theta.sin() * r]
+        })
+        .collect()
+}
+
+/// Cracks on a block: its stage (0 to 10), when that was set, and how many
+/// ticks it takes to heal one level.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockDamage {
+    pub stage: f64,
+    pub updated: Instant,
+    pub ticks_per_level: f64,
+    /// The stage last shown to everyone, as a whole number 0 to 9.
+    pub sent: i8,
+}
+
+impl BlockDamage {
+    /// The stage now, with healing applied.
+    fn healed(&self) -> f64 {
+        let healed = self.updated.elapsed().as_secs_f64() * 20.0 / self.ticks_per_level;
+        (self.stage - healed).max(0.0)
+    }
+}
+
+/// Breaking cracks on blocks have 10 levels, shown as stages 0 to 9.
+const MAX_CRACK: f64 = 9.99;
+
 pub struct Roster {
+    /// Digs in progress, by player.
+    digs: Mutex<BTreeMap<i32, Dig>>,
+    /// Cracks on blocks, by position. Blocks heal over time, so the stage is worked out when read.
+    damage: Mutex<BTreeMap<(i32, i32, i32), BlockDamage>>,
+    /// The crack animation ID each block uses. Each block has its own, so the
+    /// client shows every cracked block at once. IDs are negative, so they never
+    /// clash with player entity IDs.
+    crack_ids: Mutex<BTreeMap<(i32, i32, i32), i32>>,
+    /// Blocks mined by each player, by name, as block type ID to count.
+    mined: Mutex<BTreeMap<String, BTreeMap<i32, i32>>>,
+    /// Counts explosions, so each one gets a different seed.
+    next_blast: AtomicU64,
+    /// Samples server usage each second, and the latest sample.
+    stats_sampler: Mutex<crate::stats::Sampler>,
+    stats_now: Mutex<crate::stats::Snapshot>,
+    /// Which usage stats each player has on, by entity ID.
+    stat_viewers: Mutex<BTreeMap<i32, BTreeSet<String>>>,
+    next_crack: AtomicI32,
+    /// Crafting recipes, from the world folder or the defaults.
+    recipes: Vec<crate::recipes::Recipe>,
     players: Mutex<BTreeMap<i32, Player>>,
     /// The debug give tool, while it runs.
     give_job: Mutex<Option<GiveJob>>,
@@ -171,9 +290,19 @@ pub struct Roster {
 impl Roster {
     /// A roster with the given operator levels already set.
     pub fn new(ops: &[(String, u8)]) -> Self {
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(4096);
         let privileges = ops.iter().filter(|(_, l)| *l > 0).cloned().collect();
         Self {
+            digs: Mutex::new(BTreeMap::new()),
+            damage: Mutex::new(BTreeMap::new()),
+            crack_ids: Mutex::new(BTreeMap::new()),
+            mined: Mutex::new(BTreeMap::new()),
+            next_blast: AtomicU64::new(1),
+            stats_sampler: Mutex::new(crate::stats::Sampler::new()),
+            stats_now: Mutex::new(crate::stats::Snapshot::default()),
+            stat_viewers: Mutex::new(BTreeMap::new()),
+            next_crack: AtomicI32::new(-1),
+            recipes: crate::recipes::load(),
             players: Mutex::new(BTreeMap::new()),
             privileges: Mutex::new(privileges),
             debug_utils: false,
@@ -234,6 +363,38 @@ impl Roster {
     }
 
     /// Turns the TPS banner on or off for a player. Returns whether it is now on.
+    /// Counts a block a player mined and tells that player the new total.
+    pub fn record_mined(&self, entity_id: i32, block: i32) {
+        let name = match self.players().get(&entity_id) {
+            Some(p) => p.name.clone(),
+            None => return,
+        };
+        let value = {
+            let mut mined = self.mined.lock().unwrap_or_else(|e| e.into_inner());
+            let counts = mined.entry(name).or_default();
+            let count = counts.entry(block).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let _ = self.events.send(Event::Mined { entity_id, block, value });
+    }
+
+    /// Every block a player has mined, with the counts, for their statistics on join.
+    pub fn mined_counts(&self, name: &str) -> Vec<(i32, i32)> {
+        let mined = self.mined.lock().unwrap_or_else(|e| e.into_inner());
+        mined.get(name).map_or_else(Vec::new, |c| c.iter().map(|(&b, &n)| (b, n)).collect())
+    }
+
+    /// Plays a world event at a block for everyone.
+    pub fn world_event(&self, effect: i32, pos: BlockPos, data: i32, except: i32) {
+        let _ = self.events.send(Event::WorldEvent { effect, pos, data, except });
+    }
+
+    /// Asks one player's client to open a window of the given UI code.
+    pub fn open_debug_window(&self, entity_id: i32, code: i32) {
+        let _ = self.events.send(Event::DebugWindow { entity_id, code });
+    }
+
     pub fn toggle_tps(&self, entity_id: i32) -> bool {
         let mut viewers = self.tps_viewers.lock().unwrap_or_else(|e| e.into_inner());
         if viewers.remove(&entity_id) {
@@ -250,6 +411,35 @@ impl Roster {
     }
 
     /// Sends a TPS measurement to every session.
+    /// Samples server usage and tells every session to show it to those who asked.
+    pub fn publish_stats(&self) {
+        let snap = self.stats_sampler.lock().unwrap_or_else(|e| e.into_inner()).sample();
+        *self.stats_now.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+        let _ = self.events.send(Event::StatsTick);
+    }
+
+    pub fn stats_now(&self) -> crate::stats::Snapshot {
+        *self.stats_now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Turns a usage stat on or off for a player. Returns whether it is now on.
+    pub fn toggle_stat(&self, entity_id: i32, name: &str) -> bool {
+        let mut viewers = self.stat_viewers.lock().unwrap_or_else(|e| e.into_inner());
+        let chosen = viewers.entry(entity_id).or_default();
+        if chosen.remove(name) {
+            false
+        } else {
+            chosen.insert(name.to_string());
+            true
+        }
+    }
+
+    /// The usage stats a player has on.
+    pub fn stats_viewing(&self, entity_id: i32) -> Vec<String> {
+        let viewers = self.stat_viewers.lock().unwrap_or_else(|e| e.into_inner());
+        viewers.get(&entity_id).map_or_else(Vec::new, |c| c.iter().cloned().collect())
+    }
+
     pub fn publish_tps(&self, tps: f64) {
         let _ = self.events.send(Event::Tps(tps));
     }
@@ -343,7 +533,7 @@ impl Roster {
         let _ = self.events.send(Event::Chat(text));
     }
 
-    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+    pub fn world(&self) -> std::sync::MutexGuard<'_, World> {
         self.world.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -382,6 +572,42 @@ impl Roster {
         true
     }
 
+    /// Breaks a block that is not air, and tells everyone. Returns the state it
+    /// had, or `None` if it was already air or outside the world. Every session
+    /// sees a break, but only the first to call this gets the state, so the
+    /// break's sound and effects happen once.
+    pub fn take_block(&self, pos: BlockPos) -> Option<u16> {
+        let mut world = self.world();
+        if !world.in_bounds(pos) || world.block(pos) == sanctum::AIR {
+            return None;
+        }
+        let old = world.set_block(pos, sanctum::AIR)?;
+        drop(world);
+        let _ = self.events.send(Event::BlockChanged { pos, state: sanctum::AIR });
+        Some(old)
+    }
+
+    /// Sets many blocks at once, then tells everyone in one event. Returns how
+    /// many were inside the world.
+    pub fn set_blocks(&self, changes: Vec<(BlockPos, u16)>) -> usize {
+        let mut world = self.world();
+        let mut inside = 0;
+        let mut applied = Vec::new();
+        for (pos, state) in changes {
+            if let Some(old) = world.set_block(pos, state) {
+                inside += 1;
+                if old != state {
+                    applied.push((pos, state));
+                }
+            }
+        }
+        drop(world);
+        if !applied.is_empty() {
+            let _ = self.events.send(Event::BlocksChanged { changes: Arc::new(applied) });
+        }
+        inside
+    }
+
     /// A copy of the item in a player's main or off hand.
     pub fn item_in_hand(&self, entity_id: i32, off_hand: bool) -> Option<Vec<u8>> {
         self.players().get(&entity_id).map(|p| {
@@ -404,6 +630,8 @@ impl Roster {
             cursor: EMPTY_SLOT.to_vec(),
             state_id: 0,
             gamemode: DEFAULT_GAMEMODE,
+            flags: 0,
+            crafting: None,
         };
         let others = players.values().cloned().collect();
         players.insert(me.entity_id, me.clone());
@@ -417,6 +645,335 @@ impl Roster {
             p.pose = pose;
             let _ = self.events.send(Event::Moved(p.clone()));
         }
+    }
+
+    /// Sets or clears one entity flag for a player, and tells everyone if it changed.
+    pub fn set_flag(&self, entity_id: i32, bit: u8, on: bool) {
+        let mut players = self.players();
+        if let Some(p) = players.get_mut(&entity_id) {
+            let flags = if on { p.flags | bit } else { p.flags & !bit };
+            if flags != p.flags {
+                p.flags = flags;
+                let _ = self.events.send(Event::Posture { entity_id, flags });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn flags_of(&self, entity_id: i32) -> u8 {
+        self.players().get(&entity_id).map_or(0, |p| p.flags)
+    }
+
+    /// The crack animation ID for a block, made on first use.
+    fn crack_id(&self, pos: BlockPos) -> i32 {
+        let mut ids = self.crack_ids.lock().unwrap_or_else(|e| e.into_inner());
+        *ids.entry((pos.x, pos.y, pos.z)).or_insert_with(|| self.next_crack.fetch_sub(1, Ordering::Relaxed))
+    }
+
+    /// Forgets a block's crack animation once its cracks are gone.
+    fn forget_crack_id(&self, key: (i32, i32, i32)) {
+        self.crack_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    /// Starts or replaces a player's survival dig.
+    pub fn start_dig(&self, entity_id: i32, pos: BlockPos, full_ticks: f64) {
+        // Cracks heal until a dig starts, then only grow. Apply the healing so far now,
+        // so the dig starts from the stage the block has healed to.
+        let key = (pos.x, pos.y, pos.z);
+        let healed = self.damage_stage(pos);
+        {
+            let mut damage = self.damage.lock().unwrap_or_else(|e| e.into_inner());
+            match damage.get_mut(&key) {
+                Some(d) if healed > 0.0 => {
+                    d.stage = healed;
+                    d.updated = Instant::now();
+                }
+                _ => {
+                    damage.remove(&key);
+                }
+            }
+        }
+        self.digs.lock().unwrap_or_else(|e| e.into_inner()).insert(entity_id, Dig { pos, full_ticks });
+    }
+
+    /// Whether the player is still digging this block.
+    pub fn dig_active(&self, entity_id: i32, pos: BlockPos) -> bool {
+        self.digs.lock().unwrap_or_else(|e| e.into_inner()).get(&entity_id).is_some_and(|d| d.pos == pos)
+    }
+
+    /// Stops a player's dig. The damage it added stays on the block and heals.
+    pub fn cancel_dig(&self, entity_id: i32) {
+        self.digs.lock().unwrap_or_else(|e| e.into_inner()).remove(&entity_id);
+    }
+
+    /// The crack stage of a block now, with healing applied.
+    pub fn damage_stage(&self, pos: BlockPos) -> f64 {
+        let damage = self.damage.lock().unwrap_or_else(|e| e.into_inner());
+        damage.get(&(pos.x, pos.y, pos.z)).map_or(0.0, |d| d.healed())
+    }
+
+    /// Sets a block's crack stage. A stage of zero clears the cracks.
+    pub fn set_damage(&self, _entity_id: i32, pos: BlockPos, stage: f64, ticks_per_level: f64) {
+        let key = (pos.x, pos.y, pos.z);
+        let mut damage = self.damage.lock().unwrap_or_else(|e| e.into_inner());
+        if stage <= 0.0 {
+            if let Some(old) = damage.remove(&key) {
+                if old.sent >= 0 {
+                    let crack = self.crack_id(pos);
+                    let _ = self.events.send(Event::BreakStage { entity_id: crack, pos, stage: -1 });
+                }
+                self.forget_crack_id(key);
+            }
+            return;
+        }
+        let stage = stage.min(MAX_CRACK);
+        let shown = stage.floor() as i8;
+        damage.insert(key, BlockDamage { stage, updated: Instant::now(), ticks_per_level, sent: shown });
+        let crack = self.crack_id(pos);
+        let _ = self.events.send(Event::BreakStage { entity_id: crack, pos, stage: shown });
+    }
+
+    /// Run once per server tick. Each dig adds damage to its block, and blocks
+    /// with no digger heal. Sends the crack stage whenever it changes, and asks
+    /// every session to break a block once its damage reaches 10.
+    pub fn crack_step(&self) {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut per_block: BTreeMap<(i32, i32, i32), f64> = BTreeMap::new();
+        {
+            let digs = self.digs.lock().unwrap_or_else(|e| e.into_inner());
+            for dig in digs.values() {
+                let key = (dig.pos.x, dig.pos.y, dig.pos.z);
+                *per_block.entry(key).or_insert(0.0) += 10.0 / dig.full_ticks.max(1.0);
+            }
+        }
+
+        // Blocks with diggers gain damage. Their healing stops while they are dug.
+        let mut broken = Vec::new();
+        for (&key, &gain) in &per_block {
+            let pos = BlockPos::new(key.0, key.1, key.2);
+            // Use the stored stage, not the healed one: a block being dug doesn't heal.
+            let current = self.damage.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map_or(0.0, |d| d.stage);
+            let stage = (current + gain).min(10.0);
+            let crack = self.crack_id(pos);
+            let mut damage = self.damage.lock().unwrap_or_else(|e| e.into_inner());
+            let per_level = damage.get(&key).map_or_else(
+                || crate::breaking::ticks_per_level(placement::block_name(self.block(pos)).unwrap_or("")).unwrap_or(1.0),
+                |d| d.ticks_per_level,
+            );
+            let sent = damage.get(&key).map_or(-1, |d| d.sent);
+            let shown = stage.floor() as i8;
+            damage.insert(key, BlockDamage { stage, updated: now, ticks_per_level: per_level, sent: shown });
+            drop(damage);
+            if stage >= 10.0 {
+                broken.push((key, pos, crack));
+            } else if shown != sent {
+                events.push(Event::BreakStage { entity_id: crack, pos, stage: shown });
+            }
+        }
+        for (key, pos, crack) in broken {
+            let mut digs = self.digs.lock().unwrap_or_else(|e| e.into_inner());
+            let digger = digs.iter().find(|(_, d)| d.pos == pos).map_or(0, |(id, _)| *id);
+            digs.retain(|_, d| d.pos != pos);
+            drop(digs);
+            self.damage.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            self.forget_crack_id(key);
+            events.push(Event::BreakStage { entity_id: crack, pos, stage: -1 });
+            events.push(Event::BreakDue { pos, digger });
+        }
+
+        // Blocks nobody is digging heal.
+        {
+            let mut damage = self.damage.lock().unwrap_or_else(|e| e.into_inner());
+            let mut healed_away = Vec::new();
+            for (&key, d) in damage.iter_mut() {
+                if per_block.contains_key(&key) {
+                    continue;
+                }
+                let pos = BlockPos::new(key.0, key.1, key.2);
+                let now_stage = d.healed();
+                let crack = self.crack_id(pos);
+                if now_stage <= 0.0 {
+                    if d.sent >= 0 {
+                        events.push(Event::BreakStage { entity_id: crack, pos, stage: -1 });
+                    }
+                    healed_away.push(key);
+                    continue;
+                }
+                let stage = now_stage.floor().clamp(0.0, 9.0) as i8;
+                if stage != d.sent {
+                    d.sent = stage;
+                    events.push(Event::BreakStage { entity_id: crack, pos, stage });
+                    // Resend the block's state too, so the client redraws the cracked block.
+                    events.push(Event::BlockChanged { pos, state: self.world().block(pos) });
+                }
+            }
+            for key in healed_away {
+                damage.remove(&key);
+                self.forget_crack_id(key);
+            }
+        }
+        for event in events {
+            let _ = self.events.send(event);
+        }
+    }
+
+    /// An explosion at `center`. Blocks whose resistance is below the blast
+    /// strength break. Others crack in proportion to how hard they were hit.
+    /// Returns how many blocks broke and how many cracked.
+    pub fn explode(&self, center: BlockPos, power: f64) -> (usize, usize) {
+        // The centre is 50% stronger than the power. Rays spread out from it,
+        // losing strength to air and to the resistance of each block they reach.
+        let base = power * 1.5;
+        // Each explosion gets its own seed, so no two blasts scatter alike.
+        let seed = self.next_blast.fetch_add(1, Ordering::Relaxed) ^ nanos_now();
+        // The strongest ray that reaches each solid block, by position.
+        let mut reached: BTreeMap<(i32, i32, i32), f64> = BTreeMap::new();
+        for (i, dir) in fibonacci_directions(RAYS).into_iter().enumerate() {
+            // Each ray is 70% to 130% of the base strength, so the blast is uneven.
+            let mut intensity = base * (0.7 + 0.6 * unit_random(seed, i as u64));
+            let mut at = [center.x as f64 + 0.5, center.y as f64 + 0.5, center.z as f64 + 0.5];
+            let mut last: Option<(i32, i32, i32)> = None;
+            while intensity > 0.0 {
+                let cell = (at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32);
+                if last != Some(cell) {
+                    last = Some(cell);
+                    let state = self.block(BlockPos::new(cell.0, cell.1, cell.2));
+                    match placement::block_name(state).and_then(crate::breaking::hardness) {
+                        // Air, and anything without a hardness, costs a little strength per block.
+                        None => intensity -= AIR_DROP,
+                        Some(_) if state == sanctum::AIR => intensity -= AIR_DROP,
+                        // Unbreakable: stops the ray.
+                        Some(h) if h < 0.0 => intensity = 0.0,
+                        Some(h) => {
+                            let resistance = h as f64 * 3.0;
+                            let entry = reached.entry(cell).or_insert(0.0);
+                            *entry = entry.max(intensity);
+                            // Strong enough to get through (and break), or it stops here.
+                            intensity = if intensity >= resistance { intensity - resistance - BLOCK_DROP } else { 0.0 };
+                        }
+                    }
+                }
+                at[0] += dir[0] * RAY_STEP;
+                at[1] += dir[1] * RAY_STEP;
+                at[2] += dir[2] * RAY_STEP;
+            }
+        }
+
+        // Apply the damage once every ray has been cast, so the rays all see the same world.
+        let (mut broken, mut cracked) = (0, 0);
+        for (cell, intensity) in reached {
+            let pos = BlockPos::new(cell.0, cell.1, cell.2);
+            let state = self.block(pos);
+            let Some(resistance) = placement::block_name(state)
+                .and_then(crate::breaking::hardness)
+                .map(|h| h as f64 * 3.0)
+            else {
+                continue;
+            };
+            if intensity >= resistance {
+                if self.set_block(pos, sanctum::AIR) {
+                    self.set_damage(0, pos, 0.0, 1.0);
+                    broken += 1;
+                }
+            } else {
+                // Cracks add up with what the block already has. Full cracks break it.
+                let stage = self.damage_stage(pos) + intensity / resistance * 10.0;
+                if stage >= MAX_CRACK {
+                    if self.set_block(pos, sanctum::AIR) {
+                        self.set_damage(0, pos, 0.0, 1.0);
+                        broken += 1;
+                    }
+                } else {
+                    let per_level = crate::breaking::hardness(placement::block_name(state).unwrap_or("")).unwrap_or(1.0) as f64 * 10.0;
+                    self.set_damage(0, pos, stage, per_level);
+                    cracked += 1;
+                }
+            }
+        }
+        let _ = self.events.send(Event::Explosion { center, power });
+        (broken, cracked)
+    }
+
+    /// Opens a crafting table for a player. Returns `false` if one is already open.
+    pub fn open_crafting(&self, entity_id: i32) -> bool {
+        let mut players = self.players();
+        match players.get_mut(&entity_id) {
+            Some(p) if p.crafting.is_none() => {
+                p.crafting = Some(vec![EMPTY_SLOT.to_vec(); 10]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn crafting_open(&self, entity_id: i32) -> bool {
+        self.players().get(&entity_id).is_some_and(|p| p.crafting.is_some())
+    }
+
+    /// The crafting window as the client sees it: 46 slots, the state ID, and
+    /// the cursor. Slots 0 to 9 are the table, and 10 to 45 are the player's inventory.
+    pub fn crafting_window(&self, entity_id: i32) -> Option<(Vec<Vec<u8>>, i32, Vec<u8>)> {
+        let players = self.players();
+        let p = players.get(&entity_id)?;
+        let table = p.crafting.as_ref()?;
+        let slots = (0..INVENTORY_SLOTS)
+            .map(|w| if w <= 9 { table[w].clone() } else { p.inventory[w - 1].clone() })
+            .collect();
+        Some((slots, p.state_id, p.cursor.clone()))
+    }
+
+    /// Applies a click in the crafting window. Taking the result uses one of each
+    /// ingredient. The result is then worked out again from the grid.
+    pub fn apply_crafting(&self, entity_id: i32, changes: Vec<SlotChange>, cursor: Vec<u8>, state_id: i32) {
+        let mut players = self.players();
+        let Some(p) = players.get_mut(&entity_id) else { return };
+        let Some(table) = p.crafting.as_mut() else { return };
+        let had_result = slot_count(&table[0]) > 0;
+        let mut took_result = false;
+        for (window_slot, item) in changes {
+            if window_slot == 0 {
+                took_result |= had_result && slot_count(&item) == 0;
+            } else if window_slot <= 9 {
+                table[window_slot] = item;
+            } else if window_slot < INVENTORY_SLOTS + 1 {
+                p.inventory[window_slot - 1] = item;
+            }
+        }
+        if took_result {
+            for cell in table.iter_mut().skip(1) {
+                let n = slot_count(cell);
+                if n > 0 {
+                    *cell = with_count(cell, n - 1);
+                }
+            }
+        }
+        let grid = grid_ids(table);
+        table[0] = match crate::recipes::craft(&self.recipes, &grid) {
+            Some((item, count)) => make_slot(item, count as i32),
+            None => EMPTY_SLOT.to_vec(),
+        };
+        p.cursor = cursor;
+        p.state_id = state_id;
+    }
+
+    /// Closes the crafting table. Its grid items go back to the player's
+    /// inventory, into the first empty slot. Returns the changed inventory slots.
+    pub fn close_crafting(&self, entity_id: i32) -> Vec<SlotChange> {
+        let mut players = self.players();
+        let Some(p) = players.get_mut(&entity_id) else { return Vec::new() };
+        let Some(table) = p.crafting.take() else { return Vec::new() };
+        let mut changes = Vec::new();
+        for item in table.into_iter().skip(1) {
+            if slot_count(&item) == 0 {
+                continue;
+            }
+            if let Some(slot) = (9..INVENTORY_SLOTS).find(|&i| slot_count(&p.inventory[i]) == 0) {
+                p.inventory[slot] = item.clone();
+                changes.push((slot, item));
+            }
+        }
+        changes
     }
 
     pub fn state_id(&self, entity_id: i32) -> i32 {
@@ -601,6 +1158,48 @@ pub fn is_equipment_slot(slot: usize) -> bool {
 }
 
 /// The item ID at the start of a raw Slot, or `None` for an empty slot.
+/// The number of items in a Slot.
+fn slot_count(slot: &[u8]) -> i32 {
+    incantation::Reader::new(slot).varint().unwrap_or(0)
+}
+
+/// A Slot holding `count` of the same item and components as `slot`.
+fn with_count(slot: &[u8], count: i32) -> Vec<u8> {
+    if count <= 0 {
+        return EMPTY_SLOT.to_vec();
+    }
+    let mut rd = incantation::Reader::new(slot);
+    let _ = rd.varint();
+    let mut out = incantation::Writer::new();
+    out.varint(count);
+    out.bytes(&slot[rd.position()..]);
+    out.into_bytes()
+}
+
+/// A new Slot with no components, for a recipe result.
+fn make_slot(item: i32, count: i32) -> Vec<u8> {
+    if count <= 0 {
+        return EMPTY_SLOT.to_vec();
+    }
+    let mut out = incantation::Writer::new();
+    out.varint(count);
+    out.varint(item);
+    out.varint(0); // components added
+    out.varint(0); // components removed
+    out.into_bytes()
+}
+
+/// The item IDs of the 3x3 grid, row-major, with 0 for an empty cell.
+fn grid_ids(table: &[Vec<u8>]) -> [i32; 9] {
+    let mut grid = [0; 9];
+    for (i, cell) in grid.iter_mut().enumerate() {
+        if slot_count(&table[i + 1]) > 0 {
+            *cell = slot_item_id(&table[i + 1]).unwrap_or(0);
+        }
+    }
+    grid
+}
+
 pub fn slot_item_id(slot: &[u8]) -> Option<i32> {
     let mut rd = incantation::Reader::new(slot);
     if rd.varint().ok()? == 0 {
@@ -628,6 +1227,17 @@ pub fn after_drop(slot: &[u8], whole_stack: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_can_only_be_taken_once() {
+        let r = Roster::new(&[]);
+        let pos = BlockPos::new(0, 64, 0);
+        let stone = crate::blocks::default_state("stone").unwrap();
+        r.set_block(pos, stone);
+        assert_eq!(r.take_block(pos), Some(stone));
+        assert_eq!(r.take_block(pos), None);
+        assert_eq!(r.block(pos), sanctum::AIR);
+    }
 
     #[test]
     fn placing_uses_one_item_from_the_hand() {
@@ -680,6 +1290,262 @@ mod placement_tests {
 
     fn pose(x: f64, y: f64, z: f64) -> Pose {
         Pose { x, y, z, yaw: 0.0, pitch: 0.0, on_ground: true }
+    }
+
+    fn item_id(name: &str) -> i32 {
+        crate::item_names::ITEM_IDS.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    #[test]
+    fn crafting_shows_the_result_and_uses_ingredients_when_taken() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        assert!(r.open_crafting(id));
+        assert!(!r.open_crafting(id)); // already open
+
+        // Put a log in the top-left grid cell.
+        let log = make_slot(item_id("minecraft:oak_log"), 1);
+        r.apply_crafting(id, vec![(1, log)], EMPTY_SLOT.to_vec(), 1);
+        let (slots, _, _) = r.crafting_window(id).unwrap();
+        assert_eq!(slot_count(&slots[0]), 4); // four planks
+        assert_eq!(slot_item_id(&slots[0]), Some(item_id("minecraft:oak_planks")));
+
+        // Taking the result uses the log up.
+        r.apply_crafting(id, vec![(0, EMPTY_SLOT.to_vec())], make_slot(item_id("minecraft:oak_planks"), 4), 2);
+        let (slots, _, _) = r.crafting_window(id).unwrap();
+        assert_eq!(slot_count(&slots[1]), 0);
+        assert_eq!(slot_count(&slots[0]), 0);
+    }
+
+    #[test]
+    fn closing_crafting_returns_grid_items_to_the_inventory() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        r.open_crafting(id);
+        r.apply_crafting(id, vec![(5, make_slot(item_id("minecraft:stone"), 3))], EMPTY_SLOT.to_vec(), 1);
+        let changes = r.close_crafting(id);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(slot_count(&changes[0].1), 3);
+        assert!(!r.crafting_open(id));
+    }
+
+    #[test]
+    fn explosions_break_weak_blocks_and_crack_strong_ones() {
+        let r = Roster::new(&[]);
+        let stone = crate::blocks::default_state("stone").unwrap();
+        let air = sanctum::AIR;
+        // Stone at the centre of a small explosion: cracked, not broken.
+        r.set_block(BlockPos::new(0, 64, 0), stone);
+        let (broken, cracked) = r.explode(BlockPos::new(0, 64, 0), 1.0);
+        assert!(cracked >= 1);
+        assert_eq!(r.block(BlockPos::new(0, 64, 0)), stone);
+        assert!(r.damage_stage(BlockPos::new(0, 64, 0)) > 0.0);
+        // A dirt block in a strong blast is broken.
+        let dirt = crate::blocks::default_state("dirt").unwrap();
+        r.set_block(BlockPos::new(3, 64, 0), dirt);
+        let (broken2, _) = r.explode(BlockPos::new(0, 64, 0), 8.0);
+        assert!(broken + broken2 >= 1);
+        assert_eq!(r.block(BlockPos::new(3, 64, 0)), air);
+    }
+
+    #[test]
+    fn mining_counts_per_block_and_reports_the_total() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let mut events = session.events;
+        let id = session.me.entity_id;
+        r.record_mined(id, 1);
+        r.record_mined(id, 1);
+        let totals: Vec<i32> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                Event::Mined { entity_id, block: 1, value } if entity_id == id => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(totals, vec![1, 2]);
+        assert_eq!(r.mined_counts("Steve"), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn a_dig_starts_from_the_stage_the_block_healed_to() {
+        let r = Roster::new(&[]);
+        let pos = BlockPos::new(0, 64, 0);
+        r.set_damage(0, pos, 5.0, 1.0); // 20 levels a second
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        r.start_dig(7, pos, 100.0);
+        r.crack_step();
+        assert!(r.damage_stage(pos) < 3.5, "healed to about 2, not back to 5: {}", r.damage_stage(pos));
+    }
+
+    #[test]
+    fn a_big_area_is_one_batched_event() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let mut events = session.events;
+        let stone = crate::blocks::default_state("stone").unwrap();
+        let changes: Vec<(BlockPos, u16)> = (0..32 * 32 * 32)
+            .map(|i| (BlockPos::new(i % 32, 64 + (i / 1024) % 32, (i / 32) % 32), stone))
+            .collect();
+        assert_eq!(r.set_blocks(changes), 32 * 32 * 32);
+        let batches: Vec<usize> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                Event::BlocksChanged { changes } => Some(changes.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(batches, vec![32 * 32 * 32]);
+    }
+
+    #[test]
+    fn ray_strength_varies_within_thirty_percent() {
+        let values: Vec<f64> = (0..RAYS as u64).map(|i| unit_random(42, i)).collect();
+        assert!(values.iter().all(|&v| (0.0..1.0).contains(&v)));
+        let min = values.iter().cloned().fold(f64::MAX, f64::min);
+        let max = values.iter().cloned().fold(f64::MIN, f64::max);
+        assert!(max - min > 0.9, "rays should spread across the range: {min}..{max}");
+        assert_ne!(unit_random(1, 0), unit_random(2, 0), "different seeds give different blasts");
+    }
+
+    #[test]
+    fn a_wall_of_strong_blocks_shields_what_is_behind_it() {
+        let r = Roster::new(&[]);
+        let stone = crate::blocks::default_state("stone").unwrap();
+        let obsidian = crate::blocks::default_state("obsidian").unwrap();
+        let centre = BlockPos::new(0, 64, 0);
+        r.set_block(BlockPos::new(-1, 64, 0), stone); // on the open side, next to the centre
+        r.set_block(BlockPos::new(4, 64, 0), stone); // behind the wall
+        for y in -3..=3 {
+            for z in -3..=3 {
+                r.set_block(BlockPos::new(2, 64 + y, z), obsidian);
+            }
+        }
+        r.explode(centre, 4.0);
+        assert_eq!(r.block(BlockPos::new(-1, 64, 0)), sanctum::AIR, "stone on the open side breaks");
+        assert_eq!(r.block(BlockPos::new(4, 64, 0)), stone, "stone behind the obsidian wall is shielded");
+    }
+
+    #[test]
+    fn the_centre_is_fifty_percent_stronger_than_the_power() {
+        let r = Roster::new(&[]);
+        let stone = crate::blocks::default_state("stone").unwrap();
+        let centre = BlockPos::new(0, 64, 0);
+        r.set_block(centre, stone); // stone's resistance is 4.5
+        r.explode(centre, 3.0); // 3 * 1.5 = 4.5 at the centre, and the strongest ray is higher
+        assert_eq!(r.block(centre), sanctum::AIR);
+        let weaker = BlockPos::new(20, 64, 0);
+        r.set_block(weaker, stone);
+        r.explode(weaker, 1.0); // 1.0 * 1.5 * 1.3 at most, under stone's 4.5
+        assert_eq!(r.block(weaker), stone);
+    }
+
+    #[test]
+    fn an_explosion_breaks_a_block_that_is_already_cracked() {
+        let r = Roster::new(&[]);
+        let pos = BlockPos::new(0, 64, 0);
+        r.set_block(pos, crate::blocks::default_state("stone").unwrap());
+        r.set_damage(0, pos, 9.5, 15.0);
+        let (broken, _) = r.explode(pos, 2.0);
+        assert_eq!(broken, 1);
+        assert_eq!(r.block(pos), sanctum::AIR);
+    }
+
+    #[test]
+    fn a_dig_adds_damage_to_a_cracked_block() {
+        let r = Roster::new(&[]);
+        let pos = BlockPos::new(0, 64, 0);
+        r.set_damage(0, pos, 4.0, 1000.0);
+        r.start_dig(7, pos, 100.0);
+        r.crack_step();
+        assert!(r.damage_stage(pos) > 4.0);
+    }
+
+    /// Counts crack steps until the server asks for the block to break.
+    fn steps_to_break(r: &Roster, events: &mut broadcast::Receiver<Event>, limit: usize) -> Option<usize> {
+        for step in 1..=limit {
+            r.crack_step();
+            while let Ok(e) = events.try_recv() {
+                if matches!(e, Event::BreakDue { .. }) {
+                    return Some(step);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn one_digger_breaks_on_time_and_damage_from_many_diggers_adds_up() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let mut events = session.events;
+        let pos = BlockPos::new(0, 64, 0);
+        // Each digger adds 10 / ticks per step, so a block breaks after `ticks` steps alone.
+        r.start_dig(1, pos, 20.0);
+        assert_eq!(steps_to_break(&r, &mut events, 100), Some(20));
+
+        // Two diggers on the same block add up, so it breaks in half the steps.
+        r.start_dig(2, pos, 20.0);
+        r.start_dig(3, pos, 20.0);
+        assert_eq!(steps_to_break(&r, &mut events, 100), Some(10));
+    }
+
+    #[test]
+    fn a_cancelled_dig_stops_adding_damage() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let mut events = session.events;
+        let pos = BlockPos::new(0, 64, 0);
+        r.start_dig(session.me.entity_id, pos, 20.0);
+        r.crack_step();
+        r.cancel_dig(session.me.entity_id);
+        let before = r.damage_stage(pos);
+        assert!(!r.dig_active(session.me.entity_id, pos));
+        assert_eq!(steps_to_break(&r, &mut events, 30), None);
+        assert!(r.damage_stage(pos) <= before, "no digger, so the cracks only heal");
+    }
+
+    #[test]
+    fn healing_sends_each_level_as_it_drops() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let mut events = session.events;
+        let pos = BlockPos::new(0, 64, 0);
+        r.set_damage(0, pos, 3.0, 1.0); // one tick per level
+        while events.try_recv().is_ok() {}
+        let mut shown = Vec::new();
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            r.crack_step();
+            while let Ok(e) = events.try_recv() {
+                if let Event::BreakStage { stage, .. } = e {
+                    shown.push(stage);
+                }
+            }
+        }
+        assert!(shown.len() >= 2, "healing should send new levels as they drop: {shown:?}");
+    }
+
+    #[test]
+    fn cracks_heal_over_time() {
+        let r = Roster::new(&[]);
+        let pos = BlockPos::new(0, 64, 0);
+        r.set_damage(0, pos, 5.0, 1.0); // one tick per level: heals in 5 ticks
+        assert!(r.damage_stage(pos) > 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(r.damage_stage(pos), 0.0);
+    }
+
+    #[test]
+    fn sneaking_and_sprinting_flags_are_stored_and_cleared() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = session.me.entity_id;
+        r.set_flag(id, FLAG_SNEAKING, true);
+        r.set_flag(id, FLAG_SPRINTING, true);
+        assert_eq!(r.flags_of(id), FLAG_SNEAKING | FLAG_SPRINTING);
+        r.set_flag(id, FLAG_SNEAKING, false);
+        assert_eq!(r.flags_of(id), FLAG_SPRINTING);
     }
 
     #[test]

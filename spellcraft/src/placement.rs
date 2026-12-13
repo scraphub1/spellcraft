@@ -118,6 +118,11 @@ pub fn second_half(state: u16) -> Option<((i32, i32, i32), u16)> {
     None
 }
 
+/// The block name for a state, such as "crafting_table".
+pub fn block_name(state: u16) -> Option<&'static str> {
+    entry_for_state(state).map(|e| e.name)
+}
+
 /// Whether a state is a door (either half). Doors are thin, so they may be
 /// placed where a player stands.
 pub fn is_door(state: u16) -> bool {

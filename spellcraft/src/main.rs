@@ -4,14 +4,19 @@ mod registries;
 mod connection;
 mod armor;
 mod command;
+mod item_names;
 mod items;
+mod recipes;
 mod block_states;
+mod break_data;
+mod breaking;
 mod blocks;
 mod placement;
 mod chunk;
 mod play;
 mod roster;
 mod slot;
+mod stats;
 
 use config::Config;
 use std::io;
@@ -156,9 +161,11 @@ fn tick_loop(roster: Arc<roster::Roster>) {
         total += 1;
         ticks_in_window += 1;
         roster.give_step(now);
+        roster.crack_step();
         if now >= next_report {
             let elapsed = now.duration_since(window_start).as_secs_f64();
             roster.publish_tps(ticks_in_window as f64 / elapsed);
+            roster.publish_stats();
             window_start = now;
             ticks_in_window = 0;
             next_report = now + Duration::from_secs(1);

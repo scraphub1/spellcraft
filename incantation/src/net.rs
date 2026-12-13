@@ -214,11 +214,17 @@ async fn read_varint_stream<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<i32> 
     Err(invalid("VarInt too big"))
 }
 
+/// Bytes and packets moved since start, for the server's usage stats.
+pub static BYTES_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BYTES_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PACKETS_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Packet> {
     let len = read_varint_stream(r).await?;
     if len <= 0 || len > MAX_PACKET_LEN {
         return Err(invalid("bad packet length"));
     }
+    BYTES_IN.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
     let mut body = vec![0u8; len as usize];
     r.read_exact(&mut body).await?;
     let mut rd = Reader::new(&body);
@@ -236,7 +242,10 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(w: &mut W, id: i32, data: &[u8]
     let mut framed = Writer::new();
     framed.varint(body.len() as i32);
     framed.bytes(&body);
-    w.write_all(&framed.into_bytes()).await?;
+    let framed = framed.into_bytes();
+    BYTES_OUT.fetch_add(framed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    PACKETS_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    w.write_all(&framed).await?;
     w.flush().await
 }
 

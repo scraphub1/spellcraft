@@ -2,6 +2,8 @@
 //! framing, and the handshake packet.
 
 pub mod net;
+pub use net::{BYTES_IN, BYTES_OUT, PACKETS_OUT};
+
 
 pub use net::{read_packet, write_packet, Packet, Reader, Writer};
 

@@ -50,6 +50,16 @@ pub fn parse_mode(text: &str) -> Option<u8> {
 /// Range for `/debug tps goal`, in ticks per second.
 const MIN_TICK_GOAL: f64 = 0.0;
 
+/// Largest side of `/debug block area`.
+const MAX_AREA: i32 = 32;
+
+/// Blocks that open a window when used, for `/debug block uilist`.
+const UI_BLOCKS: &[&str] = &[
+    "chest", "trapped_chest", "ender_chest", "barrel", "shulker_box", "dispenser", "dropper", "hopper",
+    "furnace", "blast_furnace", "smoker", "crafting_table", "anvil", "enchanting_table", "brewing_stand",
+    "grindstone", "smithing_table", "stonecutter", "loom", "cartography_table", "lectern", "beacon",
+];
+
 /// Largest count `/debug item giveall` gives of one item, and the count "overstack" means.
 const MAX_GIVE: i32 = 6400;
 const OVERSTACK: i32 = 65;
@@ -91,7 +101,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "say", level: 1, usage: "/say <message>", summary: "Send a message to everyone" },
     Command { name: "op", level: 4, usage: "/op <player> [0-4]", summary: "Set a player's operator level (default 4)" },
     Command { name: "deop", level: 4, usage: "/deop <player>", summary: "Remove a player's operator level" },
-    Command { name: "debug", level: 4, usage: "/debug tick [display | goal <x|0|20|unlimited> | fixed] | /debug item giveall <wait|rate> <number|stack|overstack> | /debug block placeonentity", summary: "Debug utilities (server started with --debugutils)" },
+    Command { name: "debug", level: 4, usage: "/debug tick [display | goal <x|0|20|unlimited> | fixed] | /debug item giveall <wait|rate> <number|stack|overstack> | /debug block placeonentity | /debug block area <size> <block> | /debug block uilist | /debug stat <bandwidth|packets|cpu|memory> | /debug gui <uicode>", summary: "Debug utilities (server started with --debugutils)" },
     Command { name: "gamemode", level: 2, usage: "/gamemode <survival|creative|adventure|spectator> [player]", summary: "Change a game mode" },
     Command { name: "setblock", level: 2, usage: "/setblock <x> <y> <z> <block>", summary: "Place a block; ~ counts from you" },
 ];
@@ -163,8 +173,47 @@ fn tree(level: u8, debug: bool) -> (Vec<Node>, usize) {
         let giveall = add(&mut nodes, NODE_LITERAL, vec![pace_wait, pace_rate], Kind::Literal("giveall"));
         let item = add(&mut nodes, NODE_LITERAL, vec![giveall], Kind::Literal("item"));
         let placeonentity = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("placeonentity"));
-        let block = add(&mut nodes, NODE_LITERAL, vec![placeonentity], Kind::Literal("block"));
-        root_children.push(add(&mut nodes, NODE_LITERAL, vec![tick, item, block], Kind::Literal("debug")));
+        let power = add(
+            &mut nodes,
+            NODE_ARGUMENT | NODE_EXECUTABLE,
+            vec![],
+            Kind::Argument { name: "power", parser: Parser::Float { min: 0.1, max: 32.0 }, suggest: false },
+        );
+        let explode_pos = add(
+            &mut nodes,
+            NODE_ARGUMENT | NODE_SUGGESTIONS,
+            vec![power],
+            Kind::Argument { name: "pos", parser: Parser::BlockPos, suggest: true },
+        );
+        let explode = add(&mut nodes, NODE_LITERAL, vec![explode_pos], Kind::Literal("explode"));
+        let area_block = add(
+            &mut nodes,
+            NODE_ARGUMENT | NODE_EXECUTABLE,
+            vec![],
+            Kind::Argument { name: "block", parser: Parser::BlockState, suggest: false },
+        );
+        let area_size = add(
+            &mut nodes,
+            NODE_ARGUMENT,
+            vec![area_block],
+            Kind::Argument { name: "size", parser: Parser::Integer { min: 1, max: MAX_AREA }, suggest: false },
+        );
+        let area = add(&mut nodes, NODE_LITERAL, vec![area_size], Kind::Literal("area"));
+        let uilist = add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal("uilist"));
+        let block = add(&mut nodes, NODE_LITERAL, vec![placeonentity, area, uilist], Kind::Literal("block"));
+        let uicode = add(
+            &mut nodes,
+            NODE_ARGUMENT | NODE_EXECUTABLE,
+            vec![],
+            Kind::Argument { name: "uicode", parser: Parser::Integer { min: 0, max: 255 }, suggest: false },
+        );
+        let gui = add(&mut nodes, NODE_LITERAL, vec![uicode], Kind::Literal("gui"));
+        let stat_names: Vec<usize> = crate::stats::NAMES
+            .iter()
+            .map(|name| add(&mut nodes, NODE_LITERAL | NODE_EXECUTABLE, vec![], Kind::Literal(name)))
+            .collect();
+        let stat = add(&mut nodes, NODE_LITERAL, stat_names, Kind::Literal("stat"));
+        root_children.push(add(&mut nodes, NODE_LITERAL, vec![tick, item, block, explode, gui, stat], Kind::Literal("debug")));
     }
 
     if allowed("help") {
@@ -458,6 +507,80 @@ pub fn run(roster: &Roster, sender: &str, level: u8, line: &str) -> Vec<String> 
                         None => vec![cmd.usage.to_string()],
                     },
                 },
+                ["explode", x, y, z, power] => {
+                    let origin = if sender == CONSOLE {
+                        roster.spawn()
+                    } else {
+                        roster.player_block_pos(sender).unwrap_or_else(|| roster.spawn())
+                    };
+                    let coords = (coordinate(x, origin.x), coordinate(y, origin.y), coordinate(z, origin.z));
+                    match (coords, power.parse::<f64>()) {
+                        ((Some(x), Some(y), Some(z)), Ok(power)) if (0.1..=32.0).contains(&power) => {
+                            let (broken, cracked) = roster.explode(BlockPos::new(x, y, z), power);
+                            vec![format!("Explosion at {x} {y} {z}: {broken} blocks broke, {cracked} cracked.")]
+                        }
+                        _ => vec!["Usage: /debug explode <x> <y> <z> <power 0.1 to 32>".to_string()],
+                    }
+                }
+                ["stat", name] if crate::stats::NAMES.contains(name) => match (sender, roster.entity_id_of(sender)) {
+                    (CONSOLE, _) => vec!["Only players can show usage stats.".to_string()],
+                    (_, Some(id)) => {
+                        let on = roster.toggle_stat(id, name);
+                        vec![format!("{name} {}.", if on { "on" } else { "off" })]
+                    }
+                    (_, None) => vec![cmd.usage.to_string()],
+                },
+                ["gui", code] => match (sender, code.parse::<i32>()) {
+                    (CONSOLE, _) => vec!["Only players can open a debug UI.".to_string()],
+                    (_, Ok(code)) if (0..=255).contains(&code) => match roster.entity_id_of(sender) {
+                        Some(id) => {
+                            roster.open_debug_window(id, code);
+                            vec![format!("Opening UI code {code}.")]
+                        }
+                        None => vec![cmd.usage.to_string()],
+                    },
+                    _ => vec!["Usage: /debug gui <uicode 0 to 255>".to_string()],
+                },
+                ["block", "area", size, name] => match (sender, size.parse::<i32>(), name.split('[').next().and_then(crate::blocks::default_state)) {
+                    (CONSOLE, _, _) => vec!["Only players can place an area.".to_string()],
+                    (_, Ok(size), Some(state)) if (1..=MAX_AREA).contains(&size) => match roster.player_block_pos(sender) {
+                        Some(feet) => {
+                            // A cube of blocks directly under the player's feet, centred on them.
+                            let x0 = feet.x - size / 2;
+                            let z0 = feet.z - size / 2;
+                            let mut changes = Vec::with_capacity((size * size * size) as usize);
+                            for y in (feet.y - size)..feet.y {
+                                for x in x0..x0 + size {
+                                    for z in z0..z0 + size {
+                                        changes.push((BlockPos::new(x, y, z), state));
+                                    }
+                                }
+                            }
+                            let placed = roster.set_blocks(changes);
+                            vec![format!("Placed {placed} blocks in a {size} x {size} x {size} cube under you.")]
+                        }
+                        None => vec![cmd.usage.to_string()],
+                    },
+                    _ => vec![format!("Usage: /debug block area <size 1 to {MAX_AREA}> <block>")],
+                },
+                ["block", "uilist"] => match sender {
+                    CONSOLE => vec!["Only players can place the UI list.".to_string()],
+                    _ => match roster.player_block_pos(sender) {
+                        Some(feet) => {
+                            // One of each block with a UI, in a row two blocks apart, on the floor in front of the player.
+                            let mut placed = Vec::new();
+                            for (i, name) in UI_BLOCKS.iter().enumerate() {
+                                let Some(state) = crate::blocks::default_state(name) else { continue };
+                                let pos = BlockPos::new(feet.x + 2 + 2 * i as i32, feet.y - 1, feet.z);
+                                if roster.set_block(pos, state) {
+                                    placed.push(*name);
+                                }
+                            }
+                            vec![format!("Placed {} UI blocks in a row: {}", placed.len(), placed.join(", "))]
+                        }
+                        None => vec![cmd.usage.to_string()],
+                    },
+                },
                 ["block", "placeonentity"] => {
                     let allowed = roster.toggle_placing_on_players();
                     vec![if allowed {
@@ -658,6 +781,22 @@ mod tests {
     }
 
     #[test]
+    fn every_suggesting_argument_sets_the_suggestions_flag() {
+        // The client reads a suggestion string only when the flag is set, so a
+        // mismatch makes the whole tree undecodable.
+        for debug in [false, true] {
+            for level in 0..=4 {
+                let (nodes, _) = tree(level, debug);
+                for node in &nodes {
+                    if let Kind::Argument { name, suggest: true, .. } = node.kind {
+                        assert!(node.flags & NODE_SUGGESTIONS != 0, "argument {name} at level {level}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn declare_encodes_a_root_index() {
         let bytes = declare(4, false);
         assert!(!bytes.is_empty());
@@ -703,6 +842,50 @@ mod tests {
         r.join("Steve", [4; 16], crate::roster::Pose { x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, on_ground: true });
         assert_eq!(run(&r, "Console", CONSOLE_LEVEL, "op Steve"), vec!["Set Steve to level 4".to_string()]);
         assert_eq!(r.level("Steve"), 4);
+    }
+
+    #[test]
+    fn debug_stat_toggles_per_player() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug stat cpu")[0].starts_with("Only players"));
+        let pose = crate::roster::Pose { x: 0.5, y: 64.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true };
+        let _session = r.join("Steve", [2; 16], pose);
+        assert_eq!(run(&r, "Steve", 4, "debug stat cpu"), vec!["cpu on.".to_string()]);
+        assert_eq!(run(&r, "Steve", 4, "debug stat cpu"), vec!["cpu off.".to_string()]);
+    }
+
+    #[test]
+    fn debug_block_area_and_uilist_need_a_player() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug block area 3 stone")[0].starts_with("Only players"));
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug block uilist")[0].starts_with("Only players"));
+        assert!(run(&r, "Steve", 4, "debug block area 99 stone")[0].starts_with("Usage"));
+        assert!(run(&r, "Steve", 4, "debug block area 2 nope")[0].starts_with("Usage"));
+    }
+
+    #[test]
+    fn debug_block_area_fills_a_cube_under_the_player() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        let pose = crate::roster::Pose { x: 0.5, y: 64.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true };
+        let _session = r.join("Steve", [2; 16], pose);
+        assert_eq!(run(&r, "Steve", 4, "debug block area 3 stone"), vec!["Placed 27 blocks in a 3 x 3 x 3 cube under you.".to_string()]);
+        let stone = crate::blocks::default_state("stone").unwrap();
+        for y in 61..=63 {
+            assert_eq!(r.block(BlockPos::new(0, y, 0)), stone, "layer {y} should be stone");
+        }
+        assert_ne!(r.block(BlockPos::new(0, 64, 0)), stone, "nothing placed at the player's feet");
+    }
+
+    #[test]
+    fn debug_gui_opens_a_code_for_players_only() {
+        let mut r = roster();
+        r.set_debug_utils(true);
+        assert!(run(&r, "Console", CONSOLE_LEVEL, "debug gui 12")[0].starts_with("Only players"));
+        assert!(run(&r, "Steve", 4, "debug gui nope")[0].starts_with("Usage"));
+        assert!(run(&r, "Steve", 4, "debug gui 300")[0].starts_with("Usage"));
     }
 
     #[test]

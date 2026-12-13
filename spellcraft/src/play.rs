@@ -7,6 +7,7 @@
 //! inventory changes. Chat and everything else are ignored.
 
 use crate::placement;
+use crate::breaking;
 use crate::blocks;
 use crate::command;
 use crate::chunk;
@@ -45,6 +46,226 @@ const PLAYER_REMOVE: i32 = 0x3D;
 const SET_SLOT: i32 = 0x15;
 const WINDOW_ITEMS: i32 = 0x13;
 const BLOCK_CHANGE: i32 = 0x09;
+const WORLD_EVENT: i32 = 0x28;
+const MULTI_BLOCK_CHANGE: i32 = 0x49;
+/// Background chunk streaming: a few chunks every tick, nearest first.
+const STREAM_EVERY: Duration = Duration::from_millis(50);
+const CHUNKS_PER_STREAM: usize = 4;
+
+/// The chunks a player has, and the ones still to send, nearest and in front first.
+struct ChunkStream {
+    loaded: std::collections::HashSet<ChunkPos>,
+    queue: std::collections::VecDeque<ChunkPos>,
+    centre: ChunkPos,
+    yaw: f32,
+}
+
+impl ChunkStream {
+    /// At join the inner chunks are sent already, so they count as loaded.
+    fn new(me: &Player, cfg: &Config) -> Self {
+        let centre = chunk_of(me);
+        let mut stream = Self {
+            loaded: Default::default(),
+            queue: Default::default(),
+            centre,
+            yaw: me.pose.yaw,
+        };
+        for dz in -cfg.simulation_distance..=cfg.simulation_distance {
+            for dx in -cfg.simulation_distance..=cfg.simulation_distance {
+                stream.loaded.insert(ChunkPos { x: centre.x + dx, z: centre.z + dz });
+            }
+        }
+        stream.rebuild(cfg);
+        stream
+    }
+
+    /// Queues every chunk in view that isn't loaded yet, nearest first. Chunks in
+    /// the direction the player faces come before those behind them.
+    fn rebuild(&mut self, cfg: &Config) {
+        let radius = cfg.view_distance;
+        let (fx, fz) = ((-self.yaw.to_radians()).sin() as f64, self.yaw.to_radians().cos() as f64);
+        let mut todo: Vec<(f64, ChunkPos)> = Vec::new();
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let pos = ChunkPos { x: self.centre.x + dx, z: self.centre.z + dz };
+                if self.loaded.contains(&pos) {
+                    continue;
+                }
+                let dist2 = (dx * dx + dz * dz) as f64;
+                let ahead = (dx as f64) * fx + (dz as f64) * fz > 0.0;
+                todo.push((if ahead { dist2 } else { dist2 * 2.0 }, pos));
+            }
+        }
+        todo.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.queue = todo.into_iter().map(|(_, pos)| pos).collect();
+    }
+}
+
+/// The chunk a player is standing in.
+fn chunk_of(me: &Player) -> ChunkPos {
+    BlockPos::new(me.pose.x.floor() as i32, 0, me.pose.z.floor() as i32).chunk()
+}
+
+/// Sends the next few queued chunks to a player, and rebuilds the queue when they move to a new chunk.
+async fn stream_chunks<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    roster: &Roster,
+    cfg: &Config,
+    me: &Player,
+    stream: &mut ChunkStream,
+    syncs: &mut std::collections::HashMap<SectionKey, SectionSync>,
+) -> io::Result<()> {
+    let plains = registry_index("minecraft:worldgen/biome", PLAINS)
+        .ok_or_else(|| io::Error::other("plains missing from registry"))?;
+    let centre = chunk_of(me);
+    if centre != stream.centre {
+        stream.centre = centre;
+        stream.rebuild(cfg);
+    }
+    stream.yaw = me.pose.yaw;
+    let now = Instant::now();
+    let mut batch = Vec::new();
+    while batch.len() < CHUNKS_PER_STREAM {
+        let Some(pos) = stream.queue.pop_front() else { break };
+        if stream.loaded.contains(&pos) {
+            continue;
+        }
+        stream.loaded.insert(pos);
+        batch.push(pos);
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    write_packet(w, CHUNK_BATCH_START, &[]).await?;
+    for pos in &batch {
+        let chunk = roster.world().chunk(*pos);
+        write_packet(w, MAP_CHUNK, &chunk::map_chunk(&chunk, plains)?).await?;
+        write_packet(w, UPDATE_LIGHT, &chunk::update_light(&chunk)).await?;
+        // The client now has this chunk as it is, so its sections start from here.
+        for section in 0..sanctum::SECTION_COUNT {
+            let hash = section_hash(&chunk.section_states(section));
+            syncs.insert((pos.x, section, pos.z), SectionSync { hash, checked: now });
+        }
+    }
+    let mut done = Writer::new();
+    done.varint(batch.len() as i32);
+    write_packet(w, CHUNK_BATCH_FINISHED, &done.into_bytes()).await
+}
+
+/// How often the server checks chunk sections for changes. Each section has
+/// its own interval, set by its distance from the player (see `sync_interval`).
+const SYNC_CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// A chunk section, by chunk X, section index (0 is the bottom), and chunk Z.
+type SectionKey = (i32, usize, i32);
+
+/// What the server last knew of a section, and when it was last checked.
+struct SectionSync {
+    hash: u64,
+    checked: Instant,
+}
+
+/// How often a section is checked, by its distance in chunks from the player:
+/// nearby sections change-check every pass, far ones much less often.
+fn sync_interval(distance: i32) -> Duration {
+    match distance {
+        0..=1 => Duration::from_secs(5),
+        2..=3 => Duration::from_secs(15),
+        _ => Duration::from_secs(60),
+    }
+}
+
+/// A hash of one 16 x 16 x 16 section's block states.
+fn section_hash(states: &[u16]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    states.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Checks the sections near a player against what was last known. A changed section
+/// is sent in full, as block changes. With `send` false the state is only recorded,
+/// which is how the baseline is set when the player joins.
+async fn sync_sections<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    roster: &Roster,
+    cfg: &Config,
+    me: &Player,
+    syncs: &mut std::collections::HashMap<SectionKey, SectionSync>,
+    loaded: &std::collections::HashSet<ChunkPos>,
+    now: Instant,
+    send: bool,
+) -> io::Result<()> {
+    let centre = BlockPos::new(me.pose.x.floor() as i32, 0, me.pose.z.floor() as i32).chunk();
+    let radius = cfg.simulation_distance;
+    let mut changed: Vec<(BlockPos, u16)> = Vec::new();
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            let pos = ChunkPos { x: centre.x + dx, z: centre.z + dz };
+            if !loaded.contains(&pos) {
+                continue; // the client doesn't have this chunk yet; streaming will send it
+            }
+            let distance = dx.abs().max(dz.abs());
+            let interval = sync_interval(distance);
+            let chunk = roster.world().chunk(pos);
+            for section in 0..sanctum::SECTION_COUNT {
+                let key = (pos.x, section, pos.z);
+                let due = syncs.get(&key).is_none_or(|s| now.duration_since(s.checked) >= interval);
+                if !due {
+                    continue;
+                }
+                let states = chunk.section_states(section);
+                let hash = section_hash(&states);
+                match syncs.get_mut(&key) {
+                    Some(known) => {
+                        known.checked = now;
+                        if known.hash != hash {
+                            known.hash = hash;
+                            if send {
+                                changed.extend(section_block_changes(pos, section, &states));
+                            }
+                        }
+                    }
+                    None => {
+                        syncs.insert(key, SectionSync { hash, checked: now });
+                    }
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    send_block_changes(w, &changed).await
+}
+
+/// Every block of one section, as block changes at their world positions.
+fn section_block_changes(chunk: ChunkPos, section: usize, states: &[u16]) -> Vec<(BlockPos, u16)> {
+    let bottom = sanctum::MIN_Y + section as i32 * sanctum::CHUNK_SIZE;
+    states
+        .iter()
+        .enumerate()
+        .map(|(i, &state)| {
+            let lx = (i % 16) as i32;
+            let lz = ((i / 16) % 16) as i32;
+            let ly = (i / 256) as i32;
+            let pos = BlockPos::new(chunk.x * 16 + lx, bottom + ly, chunk.z * 16 + lz);
+            (pos, state)
+        })
+        .collect()
+}
+
+
+const EXPLOSION: i32 = 0x20;
+/// Particle types in 1.21.1: the big one for a large blast, and the small puff.
+const PARTICLE_EXPLOSION_EMITTER: i32 = 21;
+const PARTICLE_EXPLOSION: i32 = 22;
+const SOUND_EXPLODE: &str = "minecraft:entity.generic.explode";
+const STATISTICS: i32 = 0x04;
+/// The statistic category for "mined" blocks, whose statistic ID is the block type ID.
+const STAT_CATEGORY_MINED: i32 = 0;
+/// World event 2001: a block broke. Its data is the broken block's state, which makes the particles and sound.
+const EVENT_BLOCK_BREAK: i32 = 2001;
 const SYSTEM_CHAT: i32 = 0x6C;
 const ACKNOWLEDGE_DIGGING: i32 = 0x05;
 
@@ -60,6 +281,16 @@ const SB_FLYING: i32 = 0x1D;
 const SB_HELD_ITEM_SLOT: i32 = 0x2F;
 const SB_CREATIVE_SLOT: i32 = 0x32;
 const SB_ARM_ANIMATION: i32 = 0x36;
+const SB_CLOSE_WINDOW: i32 = 0x0F;
+const OPEN_WINDOW: i32 = 0x33;
+/// The window ID a debug UI opens with. It's not the crafting window.
+const WINDOW_DEBUG: i32 = 2;
+/// The crafting table's window type, in the 1.21 menu registry.
+const WINDOW_TYPE_CRAFTING: i32 = 12;
+/// The window ID a crafting table uses. The player's own inventory is window 0.
+const WINDOW_CRAFTING: i32 = 1;
+const SB_ENTITY_ACTION: i32 = 0x25;
+const ENTITY_METADATA: i32 = 0x58;
 const SB_USE_ITEM: i32 = 0x39;
 const SB_BLOCK_PLACE: i32 = 0x38;
 const SB_CHAT_COMMAND: i32 = 0x04;
@@ -77,6 +308,8 @@ const STATUS_OP_LEVEL: i8 = 24;
 const DIG_DROP_STACK: i32 = 3;
 const DIG_DROP_ITEM: i32 = 4;
 const DIG_SWAP_HANDS: i32 = 6;
+const DIG_CANCEL: i32 = 1;
+const BLOCK_BREAK_ANIMATION: i32 = 0x06;
 
 /// Block dig statuses for breaking: start and finish. Creative breaks at once.
 const DIG_BREAK_START: i32 = 0;
@@ -145,6 +378,10 @@ where
 {
     let mut me = session.me.clone();
     send_join(w, roster, cfg, &me, &session.others).await?;
+    let mined = roster.mined_counts(&me.name);
+    if !mined.is_empty() {
+        send_statistics(w, &mined).await?;
+    }
 
     let (tx, mut rx) = mpsc::channel::<Packet>(64);
     tokio::spawn(async move {
@@ -156,6 +393,13 @@ where
         }
     });
 
+    let mut section_syncs: std::collections::HashMap<SectionKey, SectionSync> = std::collections::HashMap::new();
+    // The client already has the join data, so the baseline is recorded now, not sent.
+    let mut stream = ChunkStream::new(&me, cfg);
+    sync_sections(w, roster, cfg, &me, &mut section_syncs, &stream.loaded, Instant::now(), false).await?;
+    let mut streaming = interval(STREAM_EVERY);
+    let mut resync = interval(SYNC_CHECK_EVERY);
+    resync.tick().await;
     let mut ticker = interval(KEEP_ALIVE_EVERY);
     ticker.tick().await; // the first tick fires at once; start the count now
     let mut next_id: i64 = 0;
@@ -172,6 +416,12 @@ where
                 let mut body = Writer::new();
                 body.i64(next_id);
                 write_packet(w, KEEP_ALIVE, &body.into_bytes()).await?;
+            }
+            _ = resync.tick() => {
+                sync_sections(w, roster, cfg, &me, &mut section_syncs, &stream.loaded, Instant::now(), true).await?;
+            }
+            _ = streaming.tick() => {
+                stream_chunks(w, roster, cfg, &me, &mut stream, &mut section_syncs).await?;
             }
             packet = rx.recv() => {
                 let Some(packet) = packet else { break };
@@ -268,21 +518,25 @@ async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &m
             // The client sends the slots its click changed, and the result on the cursor.
             // Only the player's own inventory (window 0) is tracked.
             let mut rd = Reader::new(&packet.data);
-            if rd.varint()? == 0 {
-                let state_id = rd.varint()?;
-                rd.skip(2 + 1)?; // clicked slot, mouse button
-                rd.varint()?; // mode
-                let count = rd.varint()?;
-                let mut changes: Vec<SlotChange> = Vec::new();
-                for _ in 0..count {
-                    let location = rd.u16()? as i16;
-                    let item = slot::read_slot(&mut rd)?;
-                    if location >= 0 {
-                        changes.push((location as usize, item));
-                    }
+            let window = rd.varint()?;
+            let state_id = rd.varint()?;
+            rd.skip(2 + 1)?; // clicked slot, mouse button
+            rd.varint()?; // mode
+            let count = rd.varint()?;
+            let mut changes: Vec<SlotChange> = Vec::new();
+            for _ in 0..count {
+                let location = rd.u16()? as i16;
+                let item = slot::read_slot(&mut rd)?;
+                if location >= 0 {
+                    changes.push((location as usize, item));
                 }
-                let cursor = slot::read_slot(&mut rd)?;
+            }
+            let cursor = slot::read_slot(&mut rd)?;
+            if window == 0 {
                 roster.apply_client(id, changes, Some(cursor), Some(state_id));
+            } else if window == WINDOW_CRAFTING && roster.crafting_open(id) {
+                roster.apply_crafting(id, changes, cursor, state_id);
+                send_crafting_window(w, roster, id).await?;
             }
         }
         SB_BLOCK_DIG => {
@@ -295,24 +549,30 @@ async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &m
             let changes = match status {
                 DIG_BREAK_START | DIG_BREAK_FINISH => {
                     let pos = BlockPos::new(x, y, z);
-                    let before = roster.block(pos);
-                    if roster.set_block(pos, sanctum::AIR) {
-                        // Sent before the acknowledgement, so the client doesn't drop its prediction early.
-                        send_block_change(w, pos, sanctum::AIR).await?;
-                        // Two-block items (doors, beds) break both halves.
-                        if let Some(off) = placement::partner_offset(before) {
-                            let other = shifted(pos, off);
-                            if placement::same_block(before, roster.block(other)) && roster.set_block(other, sanctum::AIR) {
-                                send_block_change(w, other, sanctum::AIR).await?;
+                    let creative = roster.gamemode_of(id) == 1;
+                    if status == DIG_BREAK_START {
+                        if creative {
+                            break_block(w, roster, pos, id, true).await?;
+                        } else {
+                            // Survival: the break happens on finish, once enough time has passed.
+                            let held = held_item(roster, id);
+                            let held_ref = held.as_ref().map(|(n, i)| (n.as_str(), *i));
+                            let block = placement::block_name(roster.block(pos)).unwrap_or("");
+                            match breaking::break_ticks(block, held_ref) {
+                                Some(ticks) if ticks == 0.0 => break_block(w, roster, pos, id, true).await?,
+                                Some(ticks) => roster.start_dig(id, pos, ticks),
+                                None => {}
                             }
                         }
-                        // A door standing on the block that broke falls with it.
-                        let above = shifted(pos, (0, 1, 0));
-                        let above_state = roster.block(above);
-                        if placement::is_door(above_state) && placement::partner_offset(above_state) == Some((0, 1, 0)) {
-                            remove_pair(w, roster, above, above_state).await?;
-                        }
+                    } else if !creative && !roster.dig_active(id, pos) {
+                        // Nothing to finish: put the real block back on the client.
+                        // While a dig runs, the server decides when the block breaks.
+                        send_block_change(w, pos, roster.block(pos)).await?;
                     }
+                    Vec::new()
+                }
+                DIG_CANCEL => {
+                    roster.cancel_dig(id);
                     Vec::new()
                 }
                 DIG_DROP_STACK => roster.drop_held(id, true),
@@ -348,6 +608,14 @@ async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &m
             let clicked_state = roster.block(clicked);
             if placement::is_door(clicked_state) {
                 toggle_door(w, roster, clicked, clicked_state).await?;
+                send_ack(w, sequence).await?;
+                return Ok(());
+            }
+            // A crafting table opens its grid, and places nothing.
+            if placement::block_name(clicked_state) == Some("crafting_table") {
+                if roster.open_crafting(id) {
+                    send_open_crafting(w, roster, id).await?;
+                }
                 send_ack(w, sequence).await?;
                 return Ok(());
             }
@@ -421,6 +689,25 @@ async fn handle_packet<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &m
             let hand = Reader::new(&packet.data).varint()?;
             roster.swing(id, hand == 1);
         }
+        SB_CLOSE_WINDOW => {
+            // The client closed a window. Crafting items go back to the inventory.
+            if Reader::new(&packet.data).varint()? == WINDOW_CRAFTING {
+                let changes = roster.close_crafting(id);
+                sync_slots(w, roster, id, changes).await?;
+            }
+        }
+        SB_ENTITY_ACTION => {
+            // Start and stop sneaking (0 and 1), start and stop sprinting (3 and 4).
+            let mut rd = Reader::new(&packet.data);
+            let _entity = rd.varint()?;
+            match rd.varint()? {
+                0 => roster.set_flag(id, roster::FLAG_SNEAKING, true),
+                1 => roster.set_flag(id, roster::FLAG_SNEAKING, false),
+                3 => roster.set_flag(id, roster::FLAG_SPRINTING, true),
+                4 => roster.set_flag(id, roster::FLAG_SPRINTING, false),
+                _ => {}
+            }
+        }
         SB_CHAT_MESSAGE => {
             // Plain chat goes to everyone. The message is capped at 256 characters.
             let text = Reader::new(&packet.data).string(256)?;
@@ -491,6 +778,48 @@ async fn remove_pair<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, pos: Blo
         }
     }
     Ok(())
+}
+
+/// Breaks the block at `pos`, and tells everyone. A two-block item breaks its
+/// other half, and a door standing on the broken block falls with it.
+async fn break_block<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    roster: &Roster,
+    pos: BlockPos,
+    digger: i32,
+    client_broke_it: bool,
+) -> io::Result<()> {
+    if let Some(before) = roster.take_block(pos) {
+        // Sent before the acknowledgement, so the client doesn't drop its prediction early.
+        send_block_change(w, pos, sanctum::AIR).await?;
+        // A digger whose client broke the block already played its sound, so it's skipped.
+        let except = if client_broke_it { digger } else { 0 };
+        roster.world_event(EVENT_BLOCK_BREAK, pos, before as i32, except);
+        if let Some(id) = placement::block_name(before).and_then(crate::blocks::block_id) {
+            roster.record_mined(digger, id);
+        }
+        roster.set_damage(0, pos, 0.0, 1.0); // a broken block loses its cracks
+        if let Some(off) = placement::partner_offset(before) {
+            let other = shifted(pos, off);
+            if placement::same_block(before, roster.block(other)) && roster.set_block(other, sanctum::AIR) {
+                send_block_change(w, other, sanctum::AIR).await?;
+            }
+        }
+        let above = shifted(pos, (0, 1, 0));
+        let above_state = roster.block(above);
+        if placement::is_door(above_state) && placement::partner_offset(above_state) == Some((0, 1, 0)) {
+            remove_pair(w, roster, above, above_state).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The held item in the main hand: its name without the namespace, and its ID.
+fn held_item(roster: &Roster, entity_id: i32) -> Option<(String, i32)> {
+    let slot = roster.item_in_hand(entity_id, false)?;
+    let item = roster::slot_item_id(&slot)?;
+    let (name, _) = crate::item_names::ITEM_IDS.iter().find(|(_, i)| *i == item)?;
+    Some((name.trim_start_matches("minecraft:").to_string(), item))
 }
 
 async fn send_ack<W: AsyncWrite + Unpin>(w: &mut W, sequence: i32) -> io::Result<()> {
@@ -568,6 +897,81 @@ async fn send_op_level<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, level: 
 }
 
 /// Tells a client a block now has this state.
+/// Shows a block's crack stage to the client: 0 to 9, or -1 to clear.
+async fn send_break_stage<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, pos: BlockPos, stage: i8) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(entity_id);
+    body.block_pos(pos.x, pos.y, pos.z);
+    body.u8(stage as u8);
+    write_packet(w, BLOCK_BREAK_ANIMATION, &body.into_bytes()).await
+}
+
+/// Sets this player's statistics to these totals: (block type ID, count) pairs for "mined".
+async fn send_statistics<W: AsyncWrite + Unpin>(w: &mut W, counts: &[(i32, i32)]) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(counts.len() as i32);
+    for &(block, value) in counts {
+        body.varint(STAT_CATEGORY_MINED);
+        body.varint(block);
+        body.varint(value);
+    }
+    write_packet(w, STATISTICS, &body.into_bytes()).await
+}
+
+/// Sends many block changes, one packet per chunk section.
+async fn send_block_changes<W: AsyncWrite + Unpin>(w: &mut W, changes: &[(BlockPos, u16)]) -> io::Result<()> {
+    let mut sections: std::collections::BTreeMap<(i32, i32, i32), Vec<(BlockPos, u16)>> = std::collections::BTreeMap::new();
+    for &(pos, state) in changes {
+        let key = (pos.x.div_euclid(16), pos.y.div_euclid(16), pos.z.div_euclid(16));
+        sections.entry(key).or_default().push((pos, state));
+    }
+    for ((sx, sy, sz), entries) in sections {
+        let mut body = Writer::new();
+        // Section position: x, z, then y, in the packet's bitfield layout.
+        let section = ((sx as i64 & 0x3F_FFFF) << 42) | ((sz as i64 & 0x3F_FFFF) << 20) | (sy as i64 & 0xF_FFFF);
+        body.i64(section);
+        body.varint(entries.len() as i32);
+        for (pos, state) in entries {
+            // Each record: the block state, then the block's position inside the section.
+            let (lx, ly, lz) = (pos.x.rem_euclid(16), pos.y.rem_euclid(16), pos.z.rem_euclid(16));
+            body.varint(((state as i32) << 12) | (lx << 8) | (lz << 4) | ly);
+        }
+        write_packet(w, MULTI_BLOCK_CHANGE, &body.into_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// Plays an explosion's sound and particles. The blocks it breaks come separately as block changes,
+/// so the packet doesn't remove any blocks itself.
+async fn send_explosion<W: AsyncWrite + Unpin>(w: &mut W, center: BlockPos, power: f64) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.f64(center.x as f64 + 0.5);
+    body.f64(center.y as f64 + 0.5);
+    body.f64(center.z as f64 + 0.5);
+    body.f32(power as f32);
+    body.varint(0); // affected block offsets: none
+    body.f32(0.0); // player motion, x, y, z
+    body.f32(0.0);
+    body.f32(0.0);
+    body.varint(0); // block interaction: keep the blocks
+    body.varint(PARTICLE_EXPLOSION);
+    body.varint(PARTICLE_EXPLOSION_EMITTER);
+    body.varint(0); // sound: an inline sound event...
+    body.string(SOUND_EXPLODE); // ...named here
+    body.bool(false); // with no fixed range
+    write_packet(w, EXPLOSION, &body.into_bytes()).await
+}
+
+/// Plays a world event for this player, such as a block break's particles and sound.
+async fn send_world_event<W: AsyncWrite + Unpin>(w: &mut W, effect: i32, pos: BlockPos, data: i32) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.i32(effect);
+    body.block_pos(pos.x, pos.y, pos.z);
+    body.i32(data);
+    body.bool(false); // not global: only nearby players hear it
+    write_packet(w, WORLD_EVENT, &body.into_bytes()).await
+}
+
 async fn send_block_change<W: AsyncWrite + Unpin>(w: &mut W, pos: BlockPos, state: u16) -> io::Result<()> {
     let mut body = Writer::new();
     body.block_pos(pos.x, pos.y, pos.z);
@@ -646,7 +1050,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     login.string(OVERWORLD);
     login.varint(cfg.max_players as i32);
     login.varint(cfg.view_distance);
-    login.varint(cfg.view_distance); // simulation distance
+    login.varint(cfg.simulation_distance);
     login.bool(false); // reduced debug info
     login.bool(true); // respawn screen
     login.bool(false); // limited crafting
@@ -676,7 +1080,7 @@ async fn send_join<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, cfg: &Conf
     center.varint(spawn_chunk.z);
     write_packet(w, UPDATE_VIEW_POSITION, &center.into_bytes()).await?;
 
-    let radius = cfg.view_distance;
+    let radius = cfg.simulation_distance;
     let mut sent = 0;
     write_packet(w, CHUNK_BATCH_START, &[]).await?;
     for dz in -radius..=radius {
@@ -740,7 +1144,22 @@ fn visible(viewer_mode: u8, target_mode: u8) -> bool {
 async fn show_player<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
     send_player_info(w, &[p]).await?;
     send_spawn(w, p).await?;
-    send_equipment(w, p).await
+    send_equipment(w, p).await?;
+    if p.flags != 0 {
+        send_metadata(w, p.entity_id, p.flags).await?;
+    }
+    Ok(())
+}
+
+/// Entity metadata with the entity flags (index 0, a byte). Shows sneaking and sprinting.
+async fn send_metadata<W: AsyncWrite + Unpin>(w: &mut W, entity_id: i32, flags: u8) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(entity_id);
+    body.u8(0); // index: entity flags
+    body.varint(0); // type: byte
+    body.u8(flags);
+    body.u8(0xff); // end of metadata
+    write_packet(w, ENTITY_METADATA, &body.into_bytes()).await
 }
 
 /// Removes another player from a client: the entity, then the tab list.
@@ -769,13 +1188,41 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, ev
         }
         Event::Equipped(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => send_equipment(w, &p).await,
         Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
+        Event::BreakStage { entity_id, pos, stage } => send_break_stage(w, entity_id, pos, stage).await,
+        // The server times the break: when the damage from all diggers is enough, every client breaks it.
+        Event::BreakDue { pos, digger } => break_block(w, roster, pos, digger, false).await,
+        Event::BlocksChanged { changes } => send_block_changes(w, &changes).await,
+        Event::Mined { entity_id, block, value } if entity_id == me.entity_id => send_statistics(w, &[(block, value)]).await,
+        Event::WorldEvent { except, .. } if except == me.entity_id => Ok(()),
+        Event::WorldEvent { effect, pos, data, .. } => send_world_event(w, effect, pos, data).await,
+        Event::Explosion { center, power } => send_explosion(w, center, power).await,
         Event::Chat(text) => send_system(w, &text).await,
         Event::SetSlot { entity_id, slot, item } if entity_id == me.entity_id => {
             send_slot(w, slot as i16, &item, roster.state_id(me.entity_id)).await
         }
         Event::Whisper { entity_id, text } if entity_id == me.entity_id => send_system(w, &text).await,
+        Event::DebugWindow { entity_id, code } if entity_id == me.entity_id => {
+            // Unknown codes can make the client ignore or close the window. The point is to see which code opens what.
+            let mut body = Writer::new();
+            body.varint(WINDOW_DEBUG);
+            body.varint(code);
+            body.bytes(&[0x08, 0x00, 0x00]); // title: an empty text component, as a string tag
+            write_packet(w, OPEN_WINDOW, &body.into_bytes()).await
+        }
         Event::Tps(tps) if roster.tps_on(me.entity_id) => send_action_bar(w, &format!("TPS: {tps:.1}")).await,
         Event::Tps(_) => Ok(()),
+        Event::StatsTick => {
+            let chosen = roster.stats_viewing(me.entity_id);
+            if chosen.is_empty() {
+                Ok(())
+            } else {
+                // One chat line per stat, so each one sits on its own line.
+                for line in crate::stats::format(&roster.stats_now(), &chosen).split(" | ") {
+                    send_system(w, line).await?;
+                }
+                Ok(())
+            }
+        }
         Event::GameMode { player, previous } if player.entity_id == me.entity_id => {
             // This client changed mode: its own abilities, then who it can now see.
             send_game_mode(w, player.gamemode).await?;
@@ -814,12 +1261,41 @@ async fn show<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, me: &Player, ev
             body.u8(if off_hand { ANIMATION_SWING_OFF } else { ANIMATION_SWING_MAIN });
             write_packet(w, ENTITY_ANIMATION, &body.into_bytes()).await
         }
+        Event::Posture { entity_id, flags } if entity_id != me.entity_id && visible(viewer, roster.gamemode_of(entity_id)) => {
+            send_metadata(w, entity_id, flags).await
+        }
         Event::Left(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => hide_player(w, &p).await,
         _ => Ok(()),
     }
 }
 
 /// Sends the player's whole inventory and cursor.
+/// Opens the crafting window for a player, then sends its contents.
+async fn send_open_crafting<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(WINDOW_CRAFTING);
+    body.varint(WINDOW_TYPE_CRAFTING);
+    body.bytes(&[0x08, 0x00, 0x00]); // title: an empty text component, as a string tag
+    write_packet(w, OPEN_WINDOW, &body.into_bytes()).await?;
+    send_crafting_window(w, roster, entity_id).await
+}
+
+/// Sends the crafting window's full contents.
+async fn send_crafting_window<W: AsyncWrite + Unpin>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
+    let Some((slots, state_id, cursor)) = roster.crafting_window(entity_id) else {
+        return Ok(());
+    };
+    let mut body = Writer::new();
+    body.varint(WINDOW_CRAFTING);
+    body.varint(state_id);
+    body.varint(slots.len() as i32);
+    for item in &slots {
+        body.bytes(item);
+    }
+    body.bytes(&cursor);
+    write_packet(w, WINDOW_ITEMS, &body.into_bytes()).await
+}
+
 async fn send_window_items<W: AsyncWrite + Unpin>(w: &mut W, p: &Player) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(0); // player inventory
@@ -932,6 +1408,16 @@ fn pack_position(x: i32, y: i32, z: i32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn section_hash_changes_only_when_the_section_does() {
+        let mut world = sanctum::World::blank("t");
+        let section = |w: &sanctum::World| section_hash(&w.chunk(ChunkPos { x: 0, z: 0 }).section_states(8));
+        let before = section(&world);
+        assert_eq!(before, section(&world));
+        world.set_block(sanctum::BlockPos::new(1, 64, 1), 1);
+        assert_ne!(before, section(&world));
+    }
+
     use super::*;
 
     #[test]
