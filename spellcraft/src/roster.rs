@@ -102,8 +102,11 @@ pub struct Player {
     pub gamemode: u8,
     /// Entity flags shown to others: 0x02 sneaking, 0x08 sprinting.
     pub flags: u8,
-    /// The open crafting table, if any: slot 0 is the result, slots 1 to 9 the grid.
-    pub crafting: Option<Vec<Vec<u8>>>,
+    /// The open crafting table, if any: its position, then slot 0 the result and
+    /// slots 1 to 9 the grid. The grid is kept at the table's position.
+    pub crafting: Option<(BlockPos, Vec<Vec<u8>>)>,
+    /// An open window for a block (see `windows.rs`): its kind, its position, and the slots shown.
+    pub temp: Option<(&'static crate::windows::WindowKind, BlockPos, Vec<Vec<u8>>)>,
 }
 
 /// Entity flag bits, as the client reads them from metadata.
@@ -146,6 +149,12 @@ pub enum Event {
     GameMode { player: Player, previous: u8 },
     /// A block's crack stage changed (0 to 9), or cleared (-1). Everyone sees it.
     BreakStage { entity_id: i32, pos: BlockPos, stage: i8 },
+    /// A container's contents changed. Players who have it open are sent it again.
+    ContainerChanged { pos: BlockPos, except: i32 },
+    /// A container's lid should show `viewers` people looking into it (0 closes it).
+    BlockAction { pos: BlockPos, viewers: i32, block_id: i32 },
+    /// A block sound at a position, by its sound registry ID.
+    Sound { pos: BlockPos, sound_id: i32 },
     /// Progress of a dig in progress. Everyone except the digger sees it: the
     /// digger's client animates its own dig.
     /// An explosion's sound and particles, for everyone. Its blocks come as block changes.
@@ -251,6 +260,12 @@ const MAX_CRACK: f64 = 9.99;
 pub struct Roster {
     /// Digs in progress, by player.
     digs: Mutex<BTreeMap<i32, Dig>>,
+    /// What each container holds, by position. It stays while nobody has the window open.
+    containers: Mutex<BTreeMap<(i32, i32, i32), Vec<Vec<u8>>>>,
+    /// What each player's ender chest holds, by player name.
+    ender_chests: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+    /// How many players have each container open, for the lid animation.
+    viewers: Mutex<BTreeMap<(i32, i32, i32), i32>>,
     /// Cracks on blocks, by position. Blocks heal over time, so the stage is worked out when read.
     damage: Mutex<BTreeMap<(i32, i32, i32), BlockDamage>>,
     /// The crack animation ID each block uses. Each block has its own, so the
@@ -296,6 +311,9 @@ impl Roster {
         Self {
             digs: Mutex::new(BTreeMap::new()),
             damage: Mutex::new(BTreeMap::new()),
+            containers: Mutex::new(BTreeMap::new()),
+            ender_chests: Mutex::new(BTreeMap::new()),
+            viewers: Mutex::new(BTreeMap::new()),
             crack_ids: Mutex::new(BTreeMap::new()),
             mined: Mutex::new(BTreeMap::new()),
             next_blast: AtomicU64::new(1),
@@ -317,7 +335,7 @@ impl Roster {
         }
     }
 
-    fn players(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, Player>> {
+    pub(crate) fn players(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, Player>> {
         self.players.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -327,6 +345,11 @@ impl Roster {
     }
 
     /// The game mode of an online player, by entity ID. Defaults to creative.
+    /// The player's pitch in degrees: positive looks down.
+    pub fn pitch_of(&self, entity_id: i32) -> f32 {
+        self.players().get(&entity_id).map_or(0.0, |p| p.pose.pitch)
+    }
+
     /// The player's look direction, in degrees.
     pub fn yaw_of(&self, entity_id: i32) -> f32 {
         self.players().get(&entity_id).map_or(0.0, |p| p.pose.yaw)
@@ -461,26 +484,33 @@ impl Roster {
     /// Whether a block with state `state` at `pos` would overlap a player who
     /// isn't a spectator. Players are 0.6 wide and 1.8 tall, measured from their feet.
     pub fn blocked_by_player(&self, pos: BlockPos, state: u16) -> bool {
-        if !self.place_blocked_by_players.load(Ordering::Relaxed)
-            || !crate::placement::collides(state)
-            || crate::placement::is_door(state)
-        {
+        if !self.place_blocked_by_players.load(Ordering::Relaxed) || crate::placement::is_door(state) {
             return false;
         }
-        let Some((y_min, y_max)) = crate::placement::collision_y(state) else {
+        // The block's real collision boxes, checked against each player's box in 3D.
+        self.blocked_by_boxes(pos, crate::collision_shapes::boxes(state))
+    }
+
+    /// Whether any player stands in one of `boxes` (blocks from `pos`), so a block can't go there.
+    pub fn blocked_by_boxes(&self, pos: BlockPos, boxes: &[[f64; 6]]) -> bool {
+        if boxes.is_empty() {
             return false;
-        };
+        }
         const HALF_WIDTH: f64 = 0.3;
-        const HEIGHT: f64 = 1.8;
+        const STANDING_HEIGHT: f64 = 1.8;
+        const CROUCHING_HEIGHT: f64 = 1.5;
         let (bx, by, bz) = (pos.x as f64, pos.y as f64, pos.z as f64);
         self.players().values().any(|p| {
+            let height = if p.flags & FLAG_SNEAKING != 0 { CROUCHING_HEIGHT } else { STANDING_HEIGHT };
             p.gamemode != SPECTATOR_MODE
-                && p.pose.x - HALF_WIDTH < bx + 1.0
-                && p.pose.x + HALF_WIDTH > bx
-                && p.pose.y < by + y_max
-                && p.pose.y + HEIGHT > by + y_min
-                && p.pose.z - HALF_WIDTH < bz + 1.0
-                && p.pose.z + HALF_WIDTH > bz
+                && boxes.iter().any(|b| {
+                    p.pose.x - HALF_WIDTH < bx + b[3]
+                        && p.pose.x + HALF_WIDTH > bx + b[0]
+                        && p.pose.y < by + b[4]
+                        && p.pose.y + height > by + b[1]
+                        && p.pose.z - HALF_WIDTH < bz + b[5]
+                        && p.pose.z + HALF_WIDTH > bz + b[2]
+                })
         })
     }
 
@@ -633,6 +663,7 @@ impl Roster {
             gamemode: DEFAULT_GAMEMODE,
             flags: 0,
             crafting: None,
+            temp: None,
         };
         let others = players.values().cloned().collect();
         players.insert(me.entity_id, me.clone());
@@ -660,7 +691,6 @@ impl Roster {
         }
     }
 
-    #[cfg(test)]
     pub fn flags_of(&self, entity_id: i32) -> u8 {
         self.players().get(&entity_id).map_or(0, |p| p.flags)
     }
@@ -896,85 +926,377 @@ impl Roster {
         (broken, cracked)
     }
 
-    /// Opens a crafting table for a player. Returns `false` if one is already open.
-    pub fn open_crafting(&self, entity_id: i32) -> bool {
+    /// Opens the crafting table at `pos` for a player. The grid shows what the table
+    /// holds. Returns `false` if the player already has a window or table open.
+    pub fn open_crafting(&self, entity_id: i32, pos: BlockPos) -> bool {
+        let stored = {
+            let containers = self.containers.lock().unwrap_or_else(|e| e.into_inner());
+            containers.get(&(pos.x, pos.y, pos.z)).cloned()
+        };
         let mut players = self.players();
         match players.get_mut(&entity_id) {
-            Some(p) if p.crafting.is_none() => {
-                p.crafting = Some(vec![EMPTY_SLOT.to_vec(); 10]);
+            Some(p) if p.crafting.is_none() && p.temp.is_none() => {
+                let mut grid = stored.unwrap_or_default();
+                grid.resize(9, EMPTY_SLOT.to_vec());
+                let mut table = vec![EMPTY_SLOT.to_vec()];
+                table.extend(grid);
+                table[0] = match crate::recipes::craft(&self.recipes, &grid_ids(&table)) {
+                    Some((item, count)) => make_slot(item, count as i32),
+                    None => EMPTY_SLOT.to_vec(),
+                };
+                p.crafting = Some((pos, table));
                 true
             }
             _ => false,
         }
     }
 
+    pub fn open_temp(&self, entity_id: i32, kind: &'static crate::windows::WindowKind, pos: BlockPos) -> bool {
+        let name = match self.players().get(&entity_id) {
+            Some(p) if p.temp.is_none() && p.crafting.is_none() => p.name.clone(),
+            _ => return false,
+        };
+        let stored = self.stored(&name, kind, pos);
+        let mut players = self.players();
+        let Some(p) = players.get_mut(&entity_id) else { return false };
+        let mut slots = stored.unwrap_or_default();
+        slots.resize(kind.container, EMPTY_SLOT.to_vec());
+        p.temp = Some((kind, pos, slots));
+        drop(players);
+        self.lid(pos, kind, 1);
+        true
+    }
+
+    /// What a container holds: an ender chest is per player, the rest per block.
+    fn stored(&self, name: &str, kind: &crate::windows::WindowKind, pos: BlockPos) -> Option<Vec<Vec<u8>>> {
+        if kind.block == "ender_chest" {
+            self.ender_chests.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+        } else {
+            self.containers.lock().unwrap_or_else(|e| e.into_inner()).get(&(pos.x, pos.y, pos.z)).cloned()
+        }
+    }
+
+    fn save_stored(&self, name: &str, kind: &crate::windows::WindowKind, pos: BlockPos, slots: Vec<Vec<u8>>) {
+        if kind.block == "ender_chest" {
+            self.ender_chests.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), slots);
+        } else {
+            self.containers.lock().unwrap_or_else(|e| e.into_inner()).insert((pos.x, pos.y, pos.z), slots);
+        }
+    }
+
+    /// Changes how many people have a container open, and tells everyone so its lid moves.
+    fn lid(&self, pos: BlockPos, kind: &crate::windows::WindowKind, change: i32) {
+        if !matches!(kind.block, "chest" | "trapped_chest" | "barrel" | "shulker_box" | "ender_chest") {
+            return;
+        }
+        let (before, viewers) = {
+            let mut map = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+            let n = map.entry((pos.x, pos.y, pos.z)).or_insert(0);
+            let before = *n;
+            *n = (*n + change).max(0);
+            let v = *n;
+            if v == 0 {
+                map.remove(&(pos.x, pos.y, pos.z));
+            }
+            (before, v)
+        };
+        if kind.block == "barrel" {
+            // A barrel's lid is its block state, so the change is sent as a block change.
+            let state = self.block(pos);
+            let open = viewers > 0;
+            if crate::placement::block_name(state) == Some("barrel")
+                && crate::placement::bool_property(state, "open") != Some(open)
+            {
+                self.set_block(pos, crate::placement::with_bool(state, "open", open));
+            }
+        } else {
+            let block_id = crate::blocks::block_id(kind.block).unwrap_or(0);
+            let _ = self.events.send(Event::BlockAction { pos, viewers, block_id });
+        }
+        // The sound plays when the first person opens it, and when the last one leaves.
+        if let Some((open_sound, close_sound)) = crate::windows::sounds(kind.block) {
+            if before == 0 && viewers > 0 {
+                let _ = self.events.send(Event::Sound { pos, sound_id: open_sound });
+            } else if before > 0 && viewers == 0 {
+                let _ = self.events.send(Event::Sound { pos, sound_id: close_sound });
+            }
+        }
+    }
+    pub fn temp_open(&self, entity_id: i32) -> bool {
+        self.players().get(&entity_id).is_some_and(|p| p.temp.is_some())
+    }
+
+    /// The window as the client sees it: the block's slots, then the player's
+    /// inventory (see `windows::inventory_slot`), with the state ID and cursor.
+    pub fn temp_window(&self, entity_id: i32) -> Option<(Vec<Vec<u8>>, i32, Vec<u8>)> {
+        let players = self.players();
+        let p = players.get(&entity_id)?;
+        let (kind, _, container) = p.temp.as_ref()?;
+        let mut slots = container.clone();
+        for inv in 9..=44 {
+            slots.push(p.inventory[inv].clone());
+        }
+        debug_assert_eq!(slots.len(), kind.container + 36);
+        Some((slots, p.state_id, p.cursor.clone()))
+    }
+
+    /// Applies a window click. The server works out where each item went: an item
+    /// moves from the player's inventory or cursor into the block, or back. A click
+    /// that creates or loses items is refused, and the server keeps its own state.
+    #[cfg(test)]
+    pub fn apply_temp(&self, entity_id: i32, changes: Vec<SlotChange>, cursor: Vec<u8>, state_id: i32) {
+        self.apply_temp_click(entity_id, changes, cursor, state_id, false);
+    }
+
+    /// A window click. `outside` is true when the click dropped the cursor outside the window.
+    pub fn apply_temp_click(&self, entity_id: i32, changes: Vec<SlotChange>, cursor: Vec<u8>, state_id: i32, outside: bool) {
+        let mut players = self.players();
+        let Some(p) = players.get_mut(&entity_id) else { return };
+        let Some((kind, pos, container)) = p.temp.as_mut() else { return };
+        let kind_container = kind.container;
+        let pos = *pos;
+
+        // What the player had before the click, in the window and in their hands.
+        let before_container = container.clone();
+        let before_cursor = std::mem::replace(&mut p.cursor, cursor.clone());
+        let touched: Vec<usize> = changes
+            .iter()
+            .filter_map(|(w, _)| crate::windows::inventory_slot(*w, kind_container))
+            .collect();
+        let before_inventory: Vec<(usize, Vec<u8>)> = touched.iter().map(|&i| (i, p.inventory[i].clone())).collect();
+
+        for (window_slot, item) in changes {
+            if window_slot < kind_container {
+                container[window_slot] = item;
+            } else if let Some(inv) = crate::windows::inventory_slot(window_slot, kind_container) {
+                p.inventory[inv] = item;
+            }
+        }
+
+        let before = totals(
+            before_container
+                .iter()
+                .map(Vec::as_slice)
+                .chain(before_inventory.iter().map(|(_, s)| s.as_slice()))
+                .chain(std::iter::once(before_cursor.as_slice())),
+        );
+        let after = totals(
+            container
+                .iter()
+                .map(Vec::as_slice)
+                .chain(touched.iter().map(|&i| p.inventory[i].as_slice()))
+                .chain(std::iter::once(cursor.as_slice())),
+        );
+        let allowed = if outside {
+            // Dropping from the cursor: everything else is unchanged, and the cursor only shrinks.
+            let before_rest = totals(before_container.iter().map(Vec::as_slice).chain(before_inventory.iter().map(|(_, s)| s.as_slice())));
+            let after_rest = totals(container.iter().map(Vec::as_slice).chain(touched.iter().map(|&i| p.inventory[i].as_slice())));
+            before_rest == after_rest
+                && only_shrinks(
+                    &totals(std::iter::once(before_cursor.as_slice())),
+                    &totals(std::iter::once(cursor.as_slice())),
+                )
+        } else {
+            before == after
+        };
+        if !allowed {
+            // The click created or lost items. Keep the server's view.
+            *container = before_container;
+            for (i, item) in before_inventory {
+                p.inventory[i] = item;
+            }
+            p.cursor = before_cursor;
+        }
+        p.state_id = state_id;
+        let stored = container.clone();
+        let save_kind: &'static crate::windows::WindowKind = *kind;
+        let name = p.name.clone();
+        drop(players);
+        self.save_stored(&name, save_kind, pos, stored);
+        let _ = self.events.send(Event::ContainerChanged { pos, except: entity_id });
+    }
+
+    pub fn reload_temp(&self, entity_id: i32) {
+        let (name, kind, pos) = {
+            let players = self.players();
+            let Some(p) = players.get(&entity_id) else { return };
+            let Some((kind, pos, _)) = p.temp.as_ref() else { return };
+            (p.name.clone(), *kind, *pos)
+        };
+        let mut slots = self.stored(&name, kind, pos).unwrap_or_default();
+        slots.resize(kind.container, EMPTY_SLOT.to_vec());
+        if let Some(p) = self.players().get_mut(&entity_id) {
+            if let Some((_, _, container)) = p.temp.as_mut() {
+                *container = slots;
+            }
+        }
+    }
+    /// Reloads a player's open crafting table grid from storage, and works out the result again.
+    pub fn reload_crafting(&self, entity_id: i32) {
+        let mut players = self.players();
+        let Some(p) = players.get_mut(&entity_id) else { return };
+        let Some((pos, table)) = p.crafting.as_mut() else { return };
+        let stored = self.containers.lock().unwrap_or_else(|e| e.into_inner()).get(&(pos.x, pos.y, pos.z)).cloned();
+        let mut grid = stored.unwrap_or_default();
+        grid.resize(9, EMPTY_SLOT.to_vec());
+        table.truncate(1);
+        table.extend(grid);
+        table[0] = match crate::recipes::craft(&self.recipes, &grid_ids(table)) {
+            Some((item, count)) => make_slot(item, count as i32),
+            None => EMPTY_SLOT.to_vec(),
+        };
+    }
+
+    /// The position of the block whose window a player has open, if any.
+    pub fn temp_position(&self, entity_id: i32) -> Option<BlockPos> {
+        self.players().get(&entity_id).and_then(|p| p.temp.as_ref().map(|(_, pos, _)| *pos))
+    }
+
+    pub fn crafting_position(&self, entity_id: i32) -> Option<BlockPos> {
+        self.players().get(&entity_id).and_then(|p| p.crafting.as_ref().map(|(pos, _)| *pos))
+    }
+
+    pub fn close_temp(&self, entity_id: i32) {
+        let closed = self.players().get_mut(&entity_id).and_then(|p| p.temp.take());
+        if let Some((kind, pos, _)) = closed {
+            self.lid(pos, kind, -1);
+        }
+    }
+    /// Empties a broken container into the breaker's inventory, into the first empty
+    /// slots. Items that don't fit are lost. Returns the inventory slots that changed.
+    pub fn break_container(&self, entity_id: i32, pos: BlockPos) -> Vec<SlotChange> {
+        let items = {
+            let mut containers = self.containers.lock().unwrap_or_else(|e| e.into_inner());
+            containers.remove(&(pos.x, pos.y, pos.z)).unwrap_or_default()
+        };
+        let mut players = self.players();
+        let Some(p) = players.get_mut(&entity_id) else { return Vec::new() };
+        let mut changes = Vec::new();
+        for item in items {
+            if slot_count(&item) == 0 {
+                continue;
+            }
+            if let Some(slot) = (9..=44).find(|&i| slot_count(&p.inventory[i]) == 0) {
+                p.inventory[slot] = item.clone();
+                changes.push((slot, item));
+            }
+        }
+        changes
+    }
+
     pub fn crafting_open(&self, entity_id: i32) -> bool {
         self.players().get(&entity_id).is_some_and(|p| p.crafting.is_some())
     }
 
-    /// The crafting window as the client sees it: 46 slots, the state ID, and
-    /// the cursor. Slots 0 to 9 are the table, and 10 to 45 are the player's inventory.
     pub fn crafting_window(&self, entity_id: i32) -> Option<(Vec<Vec<u8>>, i32, Vec<u8>)> {
         let players = self.players();
         let p = players.get(&entity_id)?;
-        let table = p.crafting.as_ref()?;
+        let (_, table) = p.crafting.as_ref()?;
         let slots = (0..INVENTORY_SLOTS)
             .map(|w| if w <= 9 { table[w].clone() } else { p.inventory[w - 1].clone() })
             .collect();
         Some((slots, p.state_id, p.cursor.clone()))
     }
 
-    /// Applies a click in the crafting window. Taking the result uses one of each
-    /// ingredient. The result is then worked out again from the grid.
+    #[cfg(test)]
     pub fn apply_crafting(&self, entity_id: i32, changes: Vec<SlotChange>, cursor: Vec<u8>, state_id: i32) {
+        self.apply_crafting_click(entity_id, changes, cursor, state_id, false);
+    }
+
+    /// A crafting window click. `outside` is true when the click dropped the cursor outside the window.
+    pub fn apply_crafting_click(&self, entity_id: i32, changes: Vec<SlotChange>, cursor: Vec<u8>, state_id: i32, outside: bool) {
         let mut players = self.players();
         let Some(p) = players.get_mut(&entity_id) else { return };
-        let Some(table) = p.crafting.as_mut() else { return };
-        let had_result = slot_count(&table[0]) > 0;
+        let Some((pos, table)) = p.crafting.as_mut() else { return };
+        let pos = *pos;
+
+        // The table as it is now, and as the client reports it after this click.
+        let old_table = table.clone();
+        let old_cursor = p.cursor.clone();
+        let touched: Vec<usize> = changes
+            .iter()
+            .filter_map(|(w, _)| (*w >= 10 && *w < INVENTORY_SLOTS + 1).then(|| *w - 1))
+            .collect();
+        let old_inventory: Vec<Vec<u8>> = touched.iter().map(|&i| p.inventory[i].clone()).collect();
+        let mut new_table = old_table.clone();
+        let mut new_inventory = old_inventory.clone();
+        let mut new_cursor = cursor.clone();
         let mut took_result = false;
-        for (window_slot, item) in changes {
+        for (window_slot, item) in &changes {
+            let (window_slot, item) = (*window_slot, item.clone());
             if window_slot == 0 {
-                took_result |= had_result && slot_count(&item) == 0;
+                took_result |= slot_count(&old_table[0]) > 0 && slot_count(&item) == 0;
             } else if window_slot <= 9 {
-                table[window_slot] = item;
-            } else if window_slot < INVENTORY_SLOTS + 1 {
-                p.inventory[window_slot - 1] = item;
+                new_table[window_slot] = item;
+            } else if let Some(k) = touched.iter().position(|&i| i == window_slot - 1) {
+                new_inventory[k] = item;
             }
         }
-        if took_result {
-            for cell in table.iter_mut().skip(1) {
+
+        let accepted = if took_result {
+            // Taking the result: the item must reach the cursor or inventory, and the
+            // ingredients are used up here, not by the client.
+            let mut expected = totals(std::iter::once(old_cursor.as_slice()).chain(old_inventory.iter().map(Vec::as_slice)));
+            for (item, count) in totals(std::iter::once(old_table[0].as_slice())) {
+                *expected.entry(item).or_insert(0) += count;
+            }
+            expected == totals(std::iter::once(cursor.as_slice()).chain(new_inventory.iter().map(Vec::as_slice)))
+        } else if outside {
+            let before_rest = totals(old_table.iter().map(Vec::as_slice).chain(old_inventory.iter().map(Vec::as_slice)));
+            let after_rest = totals(new_table.iter().map(Vec::as_slice).chain(new_inventory.iter().map(Vec::as_slice)));
+            before_rest == after_rest
+                && only_shrinks(
+                    &totals(std::iter::once(old_cursor.as_slice())),
+                    &totals(std::iter::once(cursor.as_slice())),
+                )
+        } else {
+            // Any other click only moves items: none may be created or lost.
+            totals(old_table.iter().map(Vec::as_slice).chain(old_inventory.iter().map(Vec::as_slice)).chain(std::iter::once(old_cursor.as_slice())))
+                == totals(new_table.iter().map(Vec::as_slice).chain(new_inventory.iter().map(Vec::as_slice)).chain(std::iter::once(cursor.as_slice())))
+        };
+        if !accepted {
+            p.state_id = state_id;
+            return;
+        }
+
+        let mut result_table = if took_result {
+            // The server uses up one of each ingredient.
+            let mut t = old_table.clone();
+            for cell in t.iter_mut().skip(1) {
                 let n = slot_count(cell);
                 if n > 0 {
                     *cell = with_count(cell, n - 1);
                 }
             }
-        }
-        let grid = grid_ids(table);
-        table[0] = match crate::recipes::craft(&self.recipes, &grid) {
+            t
+        } else {
+            new_table
+        };
+        let ids = grid_ids(&result_table);
+        result_table[0] = match crate::recipes::craft(&self.recipes, &ids) {
             Some((item, count)) => make_slot(item, count as i32),
             None => EMPTY_SLOT.to_vec(),
         };
-        p.cursor = cursor;
+        *table = result_table.clone();
+        for (k, &i) in touched.iter().enumerate() {
+            p.inventory[i] = new_inventory[k].clone();
+        }
+        p.cursor = new_cursor.split_off(0);
         p.state_id = state_id;
+        let grid: Vec<Vec<u8>> = result_table[1..=9].to_vec();
+        drop(players);
+        self.containers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((pos.x, pos.y, pos.z), grid);
+        let _ = self.events.send(Event::ContainerChanged { pos, except: entity_id });
     }
 
-    /// Closes the crafting table. Its grid items go back to the player's
-    /// inventory, into the first empty slot. Returns the changed inventory slots.
     pub fn close_crafting(&self, entity_id: i32) -> Vec<SlotChange> {
-        let mut players = self.players();
-        let Some(p) = players.get_mut(&entity_id) else { return Vec::new() };
-        let Some(table) = p.crafting.take() else { return Vec::new() };
-        let mut changes = Vec::new();
-        for item in table.into_iter().skip(1) {
-            if slot_count(&item) == 0 {
-                continue;
-            }
-            if let Some(slot) = (9..INVENTORY_SLOTS).find(|&i| slot_count(&p.inventory[i]) == 0) {
-                p.inventory[slot] = item.clone();
-                changes.push((slot, item));
-            }
+        if let Some(p) = self.players().get_mut(&entity_id) {
+            p.crafting = None;
         }
-        changes
+        Vec::new()
     }
 
     pub fn state_id(&self, entity_id: i32) -> i32 {
@@ -1164,6 +1486,31 @@ fn slot_count(slot: &[u8]) -> i32 {
     incantation::Reader::new(slot).varint().unwrap_or(0)
 }
 
+/// Whether every item in `after` is in `before`, at the same or a lower count.
+/// Used for a click that drops items from the cursor outside the window.
+fn only_shrinks(
+    before: &std::collections::BTreeMap<Vec<u8>, i32>,
+    after: &std::collections::BTreeMap<Vec<u8>, i32>,
+) -> bool {
+    after.iter().all(|(item, n)| before.get(item).is_some_and(|b| n <= b))
+}
+
+/// How many of each item the slots hold, keyed by the item and its components
+/// (not the count). Empty slots don't count.
+fn totals<'a>(slots: impl Iterator<Item = &'a [u8]>) -> std::collections::BTreeMap<Vec<u8>, i32> {
+    let mut out = std::collections::BTreeMap::new();
+    for slot in slots {
+        let count = slot_count(slot);
+        if count <= 0 {
+            continue;
+        }
+        let mut rd = incantation::Reader::new(slot);
+        let _ = rd.varint();
+        *out.entry(slot[rd.position()..].to_vec()).or_insert(0) += count;
+    }
+    out
+}
+
 /// A Slot holding `count` of the same item and components as `slot`.
 fn with_count(slot: &[u8], count: i32) -> Vec<u8> {
     if count <= 0 {
@@ -1298,21 +1645,145 @@ mod placement_tests {
     }
 
     #[test]
+    fn a_container_keeps_its_items_after_it_closes() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        let chest = crate::windows::for_block("chest").unwrap();
+        let pos = BlockPos::new(4, 64, 4);
+        assert!(r.open_temp(id, chest, pos));
+        assert!(!r.open_temp(id, chest, pos)); // one window at a time
+        // Five stones move from the player's inventory into the chest, as a real click does.
+        r.players().get_mut(&id).unwrap().inventory[9] = make_slot(item_id("minecraft:stone"), 5);
+        r.apply_temp(
+            id,
+            vec![(0, make_slot(item_id("minecraft:stone"), 5)), (chest.container, EMPTY_SLOT.to_vec())],
+            EMPTY_SLOT.to_vec(),
+            1,
+        );
+        r.close_temp(id);
+        assert!(!r.temp_open(id));
+        // Open it again, and the stone is still there.
+        assert!(r.open_temp(id, chest, pos));
+        let (slots, _, _) = r.temp_window(id).unwrap();
+        assert_eq!(slot_count(&slots[0]), 5);
+    }
+
+    #[test]
+    fn a_click_that_duplicates_an_item_is_refused() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        let anvil = crate::windows::for_block("anvil").unwrap();
+        let pos = BlockPos::new(9, 64, 9);
+        r.open_temp(id, anvil, pos);
+        // Give the player a stone in inventory slot 9, which is window slot 3 for an anvil.
+        r.players().get_mut(&id).unwrap().inventory[9] = make_slot(item_id("minecraft:stone"), 4);
+        // Moving it in is fine: the player keeps none and the anvil has four.
+        r.apply_temp(id, vec![(0, make_slot(item_id("minecraft:stone"), 4)), (3, EMPTY_SLOT.to_vec())], EMPTY_SLOT.to_vec(), 1);
+        let p = r.players();
+        assert_eq!(slot_count(&p[&id].inventory[9]), 0);
+        drop(p);
+        // A click that puts eight stones in the anvil from nothing is refused.
+        r.apply_temp(id, vec![(1, make_slot(item_id("minecraft:stone"), 8))], EMPTY_SLOT.to_vec(), 2);
+        let (slots, _, _) = r.temp_window(id).unwrap();
+        assert_eq!(slot_count(&slots[1]), 0);
+        assert_eq!(slot_count(&slots[0]), 4);
+    }
+
+    #[test]
+    fn an_ender_chest_belongs_to_its_player_and_lids_animate() {
+        let r = Roster::new(&[]);
+        let steve = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let alex = r.join("Alex", [3; 16], pose(0.5, 64.0, 0.5));
+        let mut events = r.join("Bob", [4; 16], pose(0.5, 64.0, 0.5)).events;
+        let ender = crate::windows::for_block("ender_chest").unwrap();
+        let chest = crate::windows::for_block("chest").unwrap();
+        let (steve_id, alex_id) = (steve.me.entity_id, alex.me.entity_id);
+        // Steve stores a stone in his ender chest, in one place.
+        assert!(r.open_temp(steve_id, ender, BlockPos::new(1, 64, 1)));
+        r.players().get_mut(&steve_id).unwrap().inventory[9] = make_slot(item_id("minecraft:stone"), 2);
+        r.apply_temp(steve_id, vec![(0, make_slot(item_id("minecraft:stone"), 2)), (ender.container, EMPTY_SLOT.to_vec())], EMPTY_SLOT.to_vec(), 1);
+        r.close_temp(steve_id);
+        // Alex opens an ender chest somewhere else and finds it empty; Steve finds his stone.
+        assert!(r.open_temp(alex_id, ender, BlockPos::new(9, 64, 9)));
+        assert_eq!(slot_count(&r.temp_window(alex_id).unwrap().0[0]), 0);
+        r.close_temp(alex_id);
+        assert!(r.open_temp(steve_id, ender, BlockPos::new(5, 70, 5)));
+        assert_eq!(slot_count(&r.temp_window(steve_id).unwrap().0[0]), 2);
+        // Opening a chest sends the lid open with one viewer.
+        while events.try_recv().is_ok() {}
+        assert!(r.open_temp(alex_id, chest, BlockPos::new(3, 64, 3)));
+        let opened = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, Event::BlockAction { viewers: 1, .. }));
+        assert!(opened);
+    }
+
+    #[test]
+    fn a_barrel_opens_its_lid_and_both_open_and_close_play_a_sound() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        let barrel = crate::windows::for_block("barrel").unwrap();
+        let pos = BlockPos::new(1, 64, 1);
+        let closed = crate::blocks::default_state("barrel").unwrap();
+        r.set_block(pos, closed);
+        let mut events = r.events.subscribe();
+        assert!(r.open_temp(id, barrel, pos));
+        assert_eq!(crate::placement::bool_property(r.block(pos), "open"), Some(true));
+        r.close_temp(id);
+        assert_eq!(crate::placement::bool_property(r.block(pos), "open"), Some(false));
+        let mut sounds = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if let Event::Sound { sound_id, .. } = e {
+                sounds.push(sound_id);
+            }
+        }
+        assert_eq!(sounds, vec![130, 129], "barrel open then close");
+    }
+
+    #[test]
+    fn breaking_a_container_gives_its_items_to_the_breaker() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        let barrel = crate::windows::for_block("barrel").unwrap();
+        let pos = BlockPos::new(1, 64, 1);
+        assert!(r.open_temp(id, barrel, pos));
+        // Seven stones move from the player's inventory into the barrel.
+        r.players().get_mut(&id).unwrap().inventory[9] = make_slot(item_id("minecraft:stone"), 7);
+        r.apply_temp(
+            id,
+            vec![(0, make_slot(item_id("minecraft:stone"), 7)), (barrel.container, EMPTY_SLOT.to_vec())],
+            EMPTY_SLOT.to_vec(),
+            1,
+        );
+        r.close_temp(id);
+        let changes = r.break_container(id, pos);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(slot_count(&changes[0].1), 7);
+        // Nothing is left at that position.
+        assert!(r.break_container(id, pos).is_empty());
+    }
+
+    #[test]
     fn crafting_shows_the_result_and_uses_ingredients_when_taken() {
         let r = Roster::new(&[]);
         r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
         let id = r.players().keys().copied().next().unwrap();
-        assert!(r.open_crafting(id));
-        assert!(!r.open_crafting(id)); // already open
+        let table = BlockPos::new(0, 64, 0);
+        assert!(r.open_crafting(id, table));
+        assert!(!r.open_crafting(id, table)); // already open
 
-        // Put a log in the top-left grid cell.
+        // Put a log from the inventory (window slot 10 is inventory slot 9) in the top-left grid cell.
         let log = make_slot(item_id("minecraft:oak_log"), 1);
-        r.apply_crafting(id, vec![(1, log)], EMPTY_SLOT.to_vec(), 1);
+        r.players().get_mut(&id).unwrap().inventory[9] = log.clone();
+        r.apply_crafting(id, vec![(1, log), (10, EMPTY_SLOT.to_vec())], EMPTY_SLOT.to_vec(), 1);
         let (slots, _, _) = r.crafting_window(id).unwrap();
         assert_eq!(slot_count(&slots[0]), 4); // four planks
         assert_eq!(slot_item_id(&slots[0]), Some(item_id("minecraft:oak_planks")));
 
-        // Taking the result uses the log up.
+        // Taking the result moves the planks to the cursor, and uses the log up.
         r.apply_crafting(id, vec![(0, EMPTY_SLOT.to_vec())], make_slot(item_id("minecraft:oak_planks"), 4), 2);
         let (slots, _, _) = r.crafting_window(id).unwrap();
         assert_eq!(slot_count(&slots[1]), 0);
@@ -1320,16 +1791,74 @@ mod placement_tests {
     }
 
     #[test]
-    fn closing_crafting_returns_grid_items_to_the_inventory() {
+    fn picking_up_with_the_cursor_is_allowed_and_dropping_outside_is_too() {
+        let r = Roster::new(&[]);
+        let id = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5)).me.entity_id;
+        let chest = crate::windows::for_block("chest").unwrap();
+        let pos = BlockPos::new(3, 64, 3);
+        assert!(r.open_temp(id, chest, pos));
+        let stone = make_slot(item_id("minecraft:stone"), 4);
+        // Stone sits in the chest. Picking it up puts it on the cursor, and the chest empties.
+        r.players().get_mut(&id).unwrap().temp.as_mut().unwrap().2[0] = stone.clone();
+        r.apply_temp(id, vec![(0, EMPTY_SLOT.to_vec())], stone.clone(), 1);
+        let (slots, _, cursor) = r.temp_window(id).unwrap();
+        assert_eq!(slot_count(&slots[0]), 0);
+        assert_eq!(slot_count(&cursor), 4);
+        // Dropping the cursor outside the window: the cursor empties, and nothing else changes.
+        r.apply_temp_click(id, vec![], EMPTY_SLOT.to_vec(), 2, true);
+        let (_, _, cursor) = r.temp_window(id).unwrap();
+        assert_eq!(slot_count(&cursor), 0);
+        // A cursor that grows from nothing is still refused.
+        r.apply_temp_click(id, vec![], stone, 3, false);
+        let (_, _, cursor) = r.temp_window(id).unwrap();
+        assert_eq!(slot_count(&cursor), 0);
+    }
+
+    #[test]
+    fn a_crafting_click_that_creates_items_is_refused() {
+        let r = Roster::new(&[]);
+        let session = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = session.me.entity_id;
+        assert!(r.open_crafting(id, BlockPos::new(0, 64, 0)));
+        // Eight stones appear in the grid from nothing: refused, and the grid stays empty.
+        r.apply_crafting(id, vec![(1, make_slot(item_id("minecraft:stone"), 8))], EMPTY_SLOT.to_vec(), 1);
+        let (slots, _, _) = r.crafting_window(id).unwrap();
+        assert_eq!(slot_count(&slots[1]), 0);
+    }
+
+    #[test]
+    fn other_viewers_are_told_when_a_container_changes() {
+        let r = Roster::new(&[]);
+        let a = r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let mut b_events = r.join("Alex", [3; 16], pose(0.5, 64.0, 0.5)).events;
+        let (a_id, pos) = (a.me.entity_id, BlockPos::new(7, 64, 7));
+        let chest = crate::windows::for_block("chest").unwrap();
+        assert!(r.open_temp(a_id, chest, pos));
+        r.players().get_mut(&a_id).unwrap().inventory[9] = make_slot(item_id("minecraft:stone"), 2);
+        while b_events.try_recv().is_ok() {}
+        r.apply_temp(a_id, vec![(0, make_slot(item_id("minecraft:stone"), 2)), (chest.container, EMPTY_SLOT.to_vec())], EMPTY_SLOT.to_vec(), 1);
+        let told = std::iter::from_fn(|| b_events.try_recv().ok())
+            .any(|e| matches!(e, Event::ContainerChanged { pos: p, except } if p == pos && except == a_id));
+        assert!(told);
+    }
+
+    #[test]
+    fn a_crafting_table_keeps_its_grid_after_closing() {
         let r = Roster::new(&[]);
         r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
         let id = r.players().keys().copied().next().unwrap();
-        r.open_crafting(id);
-        r.apply_crafting(id, vec![(5, make_slot(item_id("minecraft:stone"), 3))], EMPTY_SLOT.to_vec(), 1);
+        let table = BlockPos::new(2, 64, 2);
+        assert!(r.open_crafting(id, table));
+        let stone = make_slot(item_id("minecraft:stone"), 3);
+        r.players().get_mut(&id).unwrap().inventory[9] = stone.clone();
+        r.apply_crafting(id, vec![(5, stone), (10, EMPTY_SLOT.to_vec())], EMPTY_SLOT.to_vec(), 1);
         let changes = r.close_crafting(id);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(slot_count(&changes[0].1), 3);
+        assert!(changes.is_empty());
         assert!(!r.crafting_open(id));
+        // Reopen the table: the stone is still in the grid.
+        assert!(r.open_crafting(id, table));
+        let (slots, _, _) = r.crafting_window(id).unwrap();
+        assert_eq!(slot_count(&slots[5]), 3);
     }
 
     #[test]
@@ -1547,6 +2076,19 @@ mod placement_tests {
         assert_eq!(r.flags_of(id), FLAG_SNEAKING | FLAG_SPRINTING);
         r.set_flag(id, FLAG_SNEAKING, false);
         assert_eq!(r.flags_of(id), FLAG_SPRINTING);
+    }
+
+    #[test]
+    fn a_crouching_player_can_have_a_top_slab_placed_above_them() {
+        let r = Roster::new(&[]);
+        r.join("Steve", [2; 16], pose(0.5, 64.0, 0.5));
+        let id = r.players().keys().copied().next().unwrap();
+        let top_slab = crate::placement::with_property(crate::blocks::default_state("oak_slab").unwrap(), "type", "top").unwrap();
+        // The slab sits in the block above the player's feet: standing, it hits their head.
+        assert!(r.blocked_by_player(BlockPos::new(0, 65, 0), top_slab));
+        // Crouched, the player's head is 1.5 high, which clears the slab.
+        r.set_flag(id, FLAG_SNEAKING, true);
+        assert!(!r.blocked_by_player(BlockPos::new(0, 65, 0), top_slab));
     }
 
     #[test]

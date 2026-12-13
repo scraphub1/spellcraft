@@ -16,7 +16,9 @@ mod chunk;
 mod play;
 mod roster;
 mod slot;
+mod collision_shapes;
 mod stats;
+mod windows;
 
 use config::Config;
 use std::io;

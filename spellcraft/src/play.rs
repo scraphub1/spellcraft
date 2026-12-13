@@ -7,6 +7,7 @@
 //! inventory changes. Chat and everything else are ignored.
 
 use crate::placement;
+use crate::windows;
 use crate::breaking;
 use crate::blocks;
 use crate::command;
@@ -289,7 +290,7 @@ const SB_CLOSE_WINDOW: i32 = 0x0F;
 const OPEN_WINDOW: i32 = 0x33;
 /// The window ID a debug UI opens with. It's not the crafting window.
 const WINDOW_DEBUG: i32 = 2;
-/// The crafting table's window type, in the 1.21 menu registry.
+/// The crafting table's window type in the 1.21.1 menu registry (after the crafter, at 7).
 const WINDOW_TYPE_CRAFTING: i32 = 12;
 /// The window ID a crafting table uses. The player's own inventory is window 0.
 const WINDOW_CRAFTING: i32 = 1;
@@ -314,6 +315,10 @@ const DIG_DROP_ITEM: i32 = 4;
 const DIG_SWAP_HANDS: i32 = 6;
 const DIG_CANCEL: i32 = 1;
 const BLOCK_BREAK_ANIMATION: i32 = 0x06;
+const BLOCK_ACTION: i32 = 0x08;
+const SOUND_EFFECT: i32 = 0x68;
+/// The blocks sound category, in vanilla's sound source order.
+const SOUND_SOURCE_BLOCKS: i32 = 4;
 
 /// Block dig statuses for breaking: start and finish. Creative breaks at once.
 const DIG_BREAK_START: i32 = 0;
@@ -531,8 +536,11 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
             rd.varint()?; // mode
             let count = rd.varint()?;
             let mut changes: Vec<SlotChange> = Vec::new();
+            let mut outside = false;
             for _ in 0..count {
                 let location = rd.u16()? as i16;
+                // Location -999 is a click outside the window, which drops the cursor.
+                outside |= location == -999;
                 let item = slot::read_slot(&mut rd)?;
                 if location >= 0 {
                     changes.push((location as usize, item));
@@ -542,8 +550,11 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
             if window == 0 {
                 roster.apply_client(id, changes, Some(cursor), Some(state_id));
             } else if window == WINDOW_CRAFTING && roster.crafting_open(id) {
-                roster.apply_crafting(id, changes, cursor, state_id);
+                roster.apply_crafting_click(id, changes, cursor, state_id, outside);
                 send_crafting_window(w, roster, id).await?;
+            } else if window == windows::TEMP_WINDOW_ID && roster.temp_open(id) {
+                roster.apply_temp_click(id, changes, cursor, state_id, outside);
+                send_temp_window(w, roster, id).await?;
             }
         }
         SB_BLOCK_DIG => {
@@ -618,9 +629,19 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
                 send_ack(w, sequence).await?;
                 return Ok(());
             }
+            // A block that keeps no items (anvil, grindstone, ...) opens its window, and places nothing.
+            // Sneaking places a block on a container instead of opening it.
+            let sneaking = roster.flags_of(id) & roster::FLAG_SNEAKING != 0;
+            if let Some(kind) = placement::block_name(clicked_state).and_then(windows::for_block).filter(|_| !sneaking) {
+                if roster.open_temp(id, kind, clicked) {
+                    send_open_temp(w, roster, id, kind).await?;
+                }
+                send_ack(w, sequence).await?;
+                return Ok(());
+            }
             // A crafting table opens its grid, and places nothing.
-            if placement::block_name(clicked_state) == Some("crafting_table") {
-                if roster.open_crafting(id) {
+            if placement::block_name(clicked_state) == Some("crafting_table") && !sneaking {
+                if roster.open_crafting(id, clicked) {
                     send_open_crafting(w, roster, id).await?;
                 }
                 send_ack(w, sequence).await?;
@@ -634,13 +655,46 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
                 send_ack(w, sequence).await?;
                 return Ok(());
             }
+            // A slab placed into the same slab doubles it, and uses the item. That's the clicked
+            // slab's open face, or the slab beside the clicked block that the placement enters.
+            let held_block = roster
+                .item_in_hand(id, hand == 1)
+                .as_deref()
+                .and_then(crate::roster::slot_item_id)
+                .and_then(blocks::block_for_item);
+            let beside = offset(clicked, direction);
+            let doubled = held_block.and_then(|h| {
+                placement::double_slab(clicked_state, h, direction, cursor_y)
+                    .map(|s| (clicked, s))
+                    .or_else(|| {
+                        placement::double_slab(roster.block(beside), h, placement::opposite_face(direction), cursor_y)
+                            .map(|s| (beside, s))
+                    })
+            });
+            if let Some((at, doubled)) = doubled {
+                if roster.set_block(at, doubled) {
+                    send_block_change(w, at, doubled).await?;
+                    if roster.gamemode_of(id) != 1 {
+                        let changes = roster.consume_in_hand(id, hand == 1);
+                        sync_slots(w, roster, id, changes).await?;
+                    }
+                }
+                send_ack(w, sequence).await?;
+                return Ok(());
+            }
             let held = roster.item_in_hand(id, hand == 1);
             let state = held
                 .as_deref()
                 .and_then(crate::roster::slot_item_id)
                 .and_then(blocks::block_for_item)
                 .map(|item_state| {
-                    let placed = placement::state_for_placement(item_state, direction, cursor_y, roster.yaw_of(id));
+                    let placed = placement::state_for_placement_at(
+                        item_state,
+                        direction,
+                        cursor_y,
+                        roster.yaw_of(id),
+                        roster.pitch_of(id),
+                    );
                     // Full blocks beside the door, counted over its lower and upper halves.
                     let (left_full, right_full) = match placement::door_sides(placed) {
                         Some((left, right)) => {
@@ -665,11 +719,15 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
                 let second = placement::second_half(state).map(|(off, st)| (shifted(pos, off), st));
                 // Doors need a solid block beneath them.
                 let supported = !placement::is_door(state) || placement::is_full(roster.block(shifted(pos, (0, -1, 0))));
+                // The target must be empty (or a plant or liquid), and never the clicked block itself.
+                // Refused placements keep the item.
+                let open_target = |p: BlockPos| p != clicked && placement::replaceable(roster.block(p));
                 let fits = supported
+                    && open_target(pos)
                     && !roster.blocked_by_player(pos, state)
                     && match second {
                         Some((other, other_state)) => {
-                            roster.block(other) == sanctum::AIR && !roster.blocked_by_player(other, other_state)
+                            open_target(other) && !roster.blocked_by_player(other, other_state)
                         }
                         None => true,
                     };
@@ -698,9 +756,12 @@ async fn handle_packet<W: PacketWrite>(w: &mut W, roster: &Roster, me: &mut Play
         }
         SB_CLOSE_WINDOW => {
             // The client closed a window. Crafting items go back to the inventory.
-            if Reader::new(&packet.data).varint()? == WINDOW_CRAFTING {
+            let closed = Reader::new(&packet.data).varint()?;
+            if closed == WINDOW_CRAFTING {
                 let changes = roster.close_crafting(id);
                 sync_slots(w, roster, id, changes).await?;
+            } else if closed == windows::TEMP_WINDOW_ID {
+                roster.close_temp(id);
             }
         }
         SB_ENTITY_ACTION => {
@@ -808,6 +869,11 @@ async fn break_block<W: PacketWrite>(
             roster.record_mined(digger, id);
         }
         roster.set_damage(0, pos, 0.0, 1.0); // a broken block loses its cracks
+        // A container's items go to whoever broke it.
+        let changes = roster.break_container(digger, pos);
+        if !changes.is_empty() {
+            sync_slots(w, roster, digger, changes).await?;
+        }
         if let Some(off) = placement::partner_offset(before) {
             let other = shifted(pos, off);
             if placement::same_block(before, roster.block(other)) && roster.set_block(other, sanctum::AIR) {
@@ -918,6 +984,32 @@ async fn send_op_level<W: PacketWrite>(w: &mut W, entity_id: i32, level: u8) -> 
 }
 
 /// Tells a client a block now has this state.
+/// Plays a block sound at the middle of a block. Positions are sent in eighths of a block.
+async fn send_sound<W: PacketWrite>(w: &mut W, pos: BlockPos, sound_id: i32) -> io::Result<()> {
+    let mut body = Writer::new();
+    // The registry ID as-is. Adding one plays the next sound in the list (chest open plays a chicken).
+    body.varint(sound_id);
+    body.varint(SOUND_SOURCE_BLOCKS);
+    body.bytes(&(pos.x * 8 + 4).to_be_bytes());
+    body.bytes(&(pos.y * 8 + 4).to_be_bytes());
+    body.bytes(&(pos.z * 8 + 4).to_be_bytes());
+    body.bytes(&1.0f32.to_be_bytes()); // volume
+    body.bytes(&1.0f32.to_be_bytes()); // pitch
+    body.bytes(&0i64.to_be_bytes()); // seed
+    write_packet(w, SOUND_EFFECT, &body.into_bytes()).await
+}
+
+/// Opens (viewers above zero) or closes a container's lid. Action 1 is the lid, and the
+/// value is how many people are looking into it.
+async fn send_block_action<W: PacketWrite>(w: &mut W, pos: BlockPos, viewers: i32, block_id: i32) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.block_pos(pos.x, pos.y, pos.z);
+    body.u8(1);
+    body.u8(viewers.clamp(0, 255) as u8);
+    body.varint(block_id);
+    write_packet(w, BLOCK_ACTION, &body.into_bytes()).await
+}
+
 /// Shows a block's crack stage to the client: 0 to 9, or -1 to clear.
 async fn send_break_stage<W: PacketWrite>(w: &mut W, entity_id: i32, pos: BlockPos, stage: i8) -> io::Result<()> {
     let mut body = Writer::new();
@@ -1211,6 +1303,20 @@ async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Ev
         Event::Equipped(p) if p.entity_id != me.entity_id && visible(viewer, p.gamemode) => send_equipment(w, &p).await,
         Event::BlockChanged { pos, state } => send_block_change(w, pos, state).await,
         Event::BreakStage { entity_id, pos, stage } => send_break_stage(w, entity_id, pos, stage).await,
+        Event::BlockAction { pos, viewers, block_id } => send_block_action(w, pos, viewers, block_id).await,
+        Event::Sound { pos, sound_id } => send_sound(w, pos, sound_id).await,
+        // Someone else changed a container: a viewer of the same block is sent it again.
+        Event::ContainerChanged { pos, except } if except != me.entity_id => {
+            if roster.temp_position(me.entity_id) == Some(pos) {
+                roster.reload_temp(me.entity_id);
+                send_temp_window(w, roster, me.entity_id).await
+            } else if roster.crafting_position(me.entity_id) == Some(pos) {
+                roster.reload_crafting(me.entity_id);
+                send_crafting_window(w, roster, me.entity_id).await
+            } else {
+                Ok(())
+            }
+        }
         // The server times the break: when the damage from all diggers is enough, every client breaks it.
         Event::BreakDue { pos, digger } => break_block(w, roster, pos, digger, true).await,
         Event::BlocksChanged { changes } => send_block_changes(w, &changes).await,
@@ -1228,7 +1334,7 @@ async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Ev
             let mut body = Writer::new();
             body.varint(WINDOW_DEBUG);
             body.varint(code);
-            body.bytes(&[0x08, 0x00, 0x00]); // title: an empty text component, as a string tag
+            body.bytes(&window_title("Crafting"));
             write_packet(w, OPEN_WINDOW, &body.into_bytes()).await
         }
         Event::Tps(tps) if roster.tps_on(me.entity_id) => send_action_bar(w, &format!("TPS: {tps:.1}")).await,
@@ -1293,12 +1399,52 @@ async fn show<W: PacketWrite>(w: &mut W, roster: &Roster, me: &Player, event: Ev
 }
 
 /// Sends the player's whole inventory and cursor.
+/// A title for an open window, as the text-component NBT string the client expects.
+fn window_title(text: &str) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.bytes(&[0x08]); // TAG_String, unnamed
+    out.u16(text.len() as u16);
+    out.bytes(text.as_bytes());
+    out.into_bytes()
+}
+
+/// Opens a window for a block that keeps no items, then sends its contents.
+async fn send_open_temp<W: PacketWrite>(
+    w: &mut W,
+    roster: &Roster,
+    entity_id: i32,
+    kind: &windows::WindowKind,
+) -> io::Result<()> {
+    let mut body = Writer::new();
+    body.varint(windows::TEMP_WINDOW_ID);
+    body.varint(kind.window_type);
+    body.bytes(&window_title(kind.title));
+    write_packet(w, OPEN_WINDOW, &body.into_bytes()).await?;
+    send_temp_window(w, roster, entity_id).await
+}
+
+/// Sends a temporary window's full contents.
+async fn send_temp_window<W: PacketWrite>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
+    let Some((slots, state_id, cursor)) = roster.temp_window(entity_id) else {
+        return Ok(());
+    };
+    let mut body = Writer::new();
+    body.varint(windows::TEMP_WINDOW_ID);
+    body.varint(state_id);
+    body.varint(slots.len() as i32);
+    for item in &slots {
+        body.bytes(item);
+    }
+    body.bytes(&cursor);
+    write_packet(w, WINDOW_ITEMS, &body.into_bytes()).await
+}
+
 /// Opens the crafting window for a player, then sends its contents.
 async fn send_open_crafting<W: PacketWrite>(w: &mut W, roster: &Roster, entity_id: i32) -> io::Result<()> {
     let mut body = Writer::new();
     body.varint(WINDOW_CRAFTING);
     body.varint(WINDOW_TYPE_CRAFTING);
-    body.bytes(&[0x08, 0x00, 0x00]); // title: an empty text component, as a string tag
+    body.bytes(&window_title("Crafting"));
     write_packet(w, OPEN_WINDOW, &body.into_bytes()).await?;
     send_crafting_window(w, roster, entity_id).await
 }

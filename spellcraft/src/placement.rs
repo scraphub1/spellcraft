@@ -123,6 +123,20 @@ pub fn block_name(state: u16) -> Option<&'static str> {
     entry_for_state(state).map(|e| e.name)
 }
 
+/// Whether a block can be placed over: air, liquids, and plants or snow that a player breaks in an instant.
+pub fn replaceable(state: u16) -> bool {
+    if state == sanctum::AIR {
+        return true;
+    }
+    matches!(
+        block_name(state),
+        Some(
+            "water" | "lava" | "snow" | "grass" | "short_grass" | "tall_grass" | "fern" | "large_fern"
+                | "dead_bush" | "seagrass" | "tall_seagrass"
+        )
+    )
+}
+
 /// Whether a state is a door (either half). Doors are thin, so they may be
 /// placed where a player stands.
 pub fn is_door(state: u16) -> bool {
@@ -140,22 +154,49 @@ pub fn bool_property(state: u16, name: &str) -> Option<bool> {
     Some(indices[i] == 0)
 }
 
-/// The vertical extent of a block's collision shape, from the block's bottom,
-/// as (min, max) in blocks. `None` means no collision. A closed trapdoor is a
-/// thin plate at the top or bottom of its block, and an open one doesn't
-/// collide. Every other block is taken as full height.
+/// The vertical extent of a block state's collision shape, from the block's bottom, as (min, max)
+/// in blocks, from the generated table. `None` means no collision, so a player can stand in it.
 pub fn collision_y(state: u16) -> Option<(f64, f64)> {
+    crate::collision_shapes::y_extent(state)
+}
+
+/// Sets a property to one of its values by name. `None` if the property or value doesn't exist.
+pub fn with_property(state: u16, name: &str, value: &str) -> Option<u16> {
     let entry = entry_for_state(state)?;
-    if entry.name.ends_with("trapdoor") {
-        if bool_property(state, "open")? {
-            return None;
-        }
-        return Some(match property_value(state, "half")? {
-            "top" => (13.0 / 16.0, 1.0),
-            _ => (0.0, 3.0 / 16.0),
-        });
+    let mut indices = decode(entry, state);
+    let (i, p) = entry.properties.iter().enumerate().find(|(_, p)| p.name == name)?;
+    indices[i] = p.values.iter().position(|v| *v == value)? as u16;
+    Some(encode(entry, &indices))
+}
+
+/// The face opposite `face`. Down and up, north and south, west and east are pairs.
+pub fn opposite_face(face: i32) -> i32 {
+    match face {
+        0 => 1,
+        1 => 0,
+        f if f % 2 == 0 => f + 1,
+        f => f - 1,
     }
-    Some((0.0, 1.0))
+}
+
+/// The slab state after a slab of the same kind is placed into `target`, entering its
+/// `face`. A bottom slab's open face is its top, and a top slab's is its bottom. A side
+/// face counts when the placement is in the open half (above a bottom slab, below a top one).
+pub fn double_slab(target: u16, held: u16, face: i32, cursor_y: f32) -> Option<u16> {
+    let name = block_name(target)?;
+    if !name.ends_with("_slab") || block_name(held) != Some(name) {
+        return None;
+    }
+    let (open_face, open_half) = match property_value(target, "type")? {
+        "bottom" => (1, cursor_y > 0.5),
+        "top" => (0, cursor_y < 0.5),
+        _ => return None,
+    };
+    let side = face >= 2;
+    if face != open_face && !(side && open_half) {
+        return None;
+    }
+    with_property(target, "type", "double")
 }
 
 /// Sets a boolean property.
@@ -165,11 +206,6 @@ pub fn with_bool(state: u16, name: &str, value: bool) -> u16 {
     let (i, _) = entry.properties.iter().enumerate().find(|(_, p)| p.name == name).unwrap();
     indices[i] = if value { 0 } else { 1 };
     encode(entry, &indices)
-}
-
-/// Whether a state has a collision box, so it can't be placed where a player stands.
-pub fn collides(state: u16) -> bool {
-    entry_for_state(state).is_some_and(|e| e.collides)
 }
 
 /// The state after a right-click toggles it: a trapdoor opens or closes, and a
@@ -267,7 +303,65 @@ pub fn same_block(a: u16, b: u16) -> bool {
 
 /// The state to place for `item_state` (the item's default block state), given
 /// how it was placed. Properties not listed here keep the item's default.
+#[cfg(test)]
 pub fn state_for_placement(item_state: u16, face: i32, cursor_y: f32, yaw: f32) -> u16 {
+    state_for_placement_at(item_state, face, cursor_y, yaw, 0.0)
+}
+
+fn opposite_facing(facing: &str) -> &'static str {
+    match facing {
+        "north" => "south",
+        "south" => "north",
+        "east" => "west",
+        "west" => "east",
+        "up" => "down",
+        _ => "up",
+    }
+}
+
+/// The look direction as one of the six facings, nearest to where the player looks.
+/// Vanilla's dispensers and barrels use this, so they can face up or down.
+fn nearest_look_facing(yaw: f32, pitch: f32) -> &'static str {
+    let (yaw, pitch) = (yaw.to_radians(), pitch.to_radians());
+    let (dx, dy, dz) = (-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos());
+    let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
+    if ay >= ax && ay >= az {
+        if dy > 0.0 { "up" } else { "down" }
+    } else if ax >= az {
+        if dx > 0.0 { "east" } else { "west" }
+    } else if dz > 0.0 {
+        "south"
+    } else {
+        "north"
+    }
+}
+
+/// The facing for a clicked face: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
+fn face_facing(face: i32) -> &'static str {
+    match face {
+        0 => "down",
+        1 => "up",
+        2 => "north",
+        3 => "south",
+        4 => "west",
+        _ => "east",
+    }
+}
+
+/// The facing a block gets from the player's view: horizontal facings turn
+/// 90 degrees clockwise for anvils, and face the player for the rest.
+fn clockwise(facing: &str) -> &'static str {
+    match facing {
+        "north" => "east",
+        "east" => "south",
+        "south" => "west",
+        _ => "north",
+    }
+}
+
+/// The same as `state_for_placement`, with the player's pitch too, so dispensers
+/// and barrels can face up or down.
+pub fn state_for_placement_at(item_state: u16, face: i32, cursor_y: f32, yaw: f32, pitch: f32) -> u16 {
     let Some(entry) = entry_for_state(item_state) else {
         return item_state;
     };
@@ -295,6 +389,32 @@ pub fn state_for_placement(item_state: u16, face: i32, cursor_y: f32, yaw: f32) 
                 5 => Some("east"),
                 _ => None,
             },
+            // Grindstones sit on the block they're placed on, hang from a ceiling, or attach to a wall.
+            "face" if entry.name == "grindstone" => Some(match face {
+                0 => "ceiling",
+                1 => "floor",
+                _ => "wall",
+            }),
+            "facing" if entry.name == "grindstone" => Some(match face {
+                2..=5 => face_facing(face),
+                _ => look_facing(yaw),
+            }),
+            // Anvils turn the look direction 90 degrees clockwise.
+            "facing" if entry.name == "anvil" => Some(clockwise(look_facing(yaw))),
+            // Hoppers point into the block they're placed against, or down.
+            "facing" if entry.name == "hopper" => Some(match face {
+                2 => "south",
+                3 => "north",
+                4 => "east",
+                5 => "west",
+                _ => "down",
+            }),
+            // Droppers, dispensers, and barrels face the player, up or down as they look.
+            "facing" if matches!(entry.name, "dropper" | "dispenser" | "barrel") => {
+                Some(opposite_facing(nearest_look_facing(yaw, pitch)))
+            }
+            // Shulker boxes open out from the side that was clicked.
+            "facing" if entry.name.ends_with("shulker_box") => Some(face_facing(face)),
             "face" if is_lever => Some(match face {
                 0 => "ceiling",
                 1 => "floor",
@@ -436,7 +556,8 @@ mod tests {
         assert_eq!(collision_y(bottom), Some((0.0, 3.0 / 16.0)));
         let top = encode_half(closed_bottom, "top");
         assert_eq!(collision_y(top), Some((13.0 / 16.0, 1.0)));
-        assert_eq!(collision_y(with_bool(top, "open", true)), None);
+        // An open trapdoor is a thin wall, still full height.
+        assert_eq!(collision_y(with_bool(top, "open", true)), Some((0.0, 1.0)));
         assert_eq!(collision_y(default("stone")), Some((0.0, 1.0)));
     }
 
@@ -492,11 +613,66 @@ mod tests {
     }
 
     #[test]
+    fn block_rules_for_the_new_placements() {
+        // Anvil: the look direction, turned clockwise (looking north gives east).
+        let anvil = state_for_placement(default("anvil"), 1, 0.5, 180.0);
+        assert_eq!(property_value(anvil, "facing"), Some("east"));
+        // Grindstone: clicking the top sits it on the block; clicking a side attaches it.
+        let grind = default("grindstone");
+        assert_eq!(property_value(state_for_placement(grind, 1, 0.5, 0.0), "face"), Some("floor"));
+        assert_eq!(property_value(state_for_placement(grind, 2, 0.5, 0.0), "face"), Some("wall"));
+        // Hopper: into the block it's placed against, or down from the top or bottom.
+        let hopper = default("hopper");
+        assert_eq!(property_value(state_for_placement(hopper, 2, 0.5, 0.0), "facing"), Some("south"));
+        assert_eq!(property_value(state_for_placement(hopper, 1, 0.5, 0.0), "facing"), Some("down"));
+        assert_eq!(property_value(state_for_placement(hopper, 0, 0.5, 0.0), "facing"), Some("down"));
+        // Dispenser: faces the player, up when they look down, down when they look up.
+        let disp = default("dispenser");
+        assert_eq!(property_value(state_for_placement_at(disp, 1, 0.5, 0.0, 80.0), "facing"), Some("up"));
+        assert_eq!(property_value(state_for_placement_at(disp, 1, 0.5, 0.0, -80.0), "facing"), Some("down"));
+        assert_eq!(property_value(state_for_placement_at(disp, 1, 0.5, 0.0, 0.0), "facing"), Some("north"));
+        // Shulker box: opens out from the side that was clicked.
+        let shulker = default("shulker_box");
+        assert_eq!(property_value(state_for_placement(shulker, 1, 0.5, 0.0), "facing"), Some("up"));
+        assert_eq!(property_value(state_for_placement(shulker, 4, 0.5, 0.0), "facing"), Some("west"));
+    }
+
+    #[test]
     fn toggling_a_door_flips_its_open_state() {
         let door = default("oak_door");
         let closed = with_bool(door, "open", false);
         assert_eq!(bool_property(closed, "open"), Some(false));
         assert_eq!(bool_property(with_bool(closed, "open", true), "open"), Some(true));
+    }
+
+    #[test]
+    fn collision_heights_come_from_the_shape_data() {
+        // A pressure plate has no collision box, so a player can stand in it.
+        assert_eq!(collision_y(default("stone_pressure_plate")), None);
+        // A carpet's box is 1/16 of a block tall.
+        assert_eq!(collision_y(default("white_carpet")), Some((0.0, 1.0 / 16.0)));
+        assert_eq!(collision_y(default("stone")), Some((0.0, 1.0)));
+        assert_eq!(collision_y(sanctum::AIR), None);
+    }
+
+    #[test]
+    fn a_slab_entering_the_same_slab_makes_a_double_slab() {
+        let bottom = with_property(default("oak_slab"), "type", "bottom").unwrap();
+        let top = with_property(default("oak_slab"), "type", "top").unwrap();
+        let double = with_property(default("oak_slab"), "type", "double").unwrap();
+        // Entering a bottom slab's top face (face 1), or a top slab's bottom face (face 0).
+        assert_eq!(double_slab(bottom, bottom, 1, 0.5), Some(double));
+        assert_eq!(double_slab(top, bottom, 0, 0.5), Some(double));
+        // Either half of the same slab doubles it on the open face.
+        assert_eq!(double_slab(bottom, top, 1, 0.5), Some(double));
+        // From the side, only in the open half: upper half for a bottom slab, lower for a top one.
+        assert_eq!(double_slab(bottom, bottom, 2, 0.75), Some(double));
+        assert_eq!(double_slab(bottom, bottom, 2, 0.25), None);
+        assert_eq!(double_slab(top, bottom, 4, 0.25), Some(double));
+        // Other faces, other slabs, and other blocks don't double.
+        assert_eq!(double_slab(bottom, bottom, 0, 0.5), None);
+        assert_eq!(double_slab(bottom, default("stone_slab"), 1, 0.5), None);
+        assert_eq!(double_slab(bottom, default("stone"), 1, 0.5), None);
     }
 
     #[test]
